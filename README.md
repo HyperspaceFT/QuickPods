@@ -49,3 +49,7 @@ quickpods --disconnect [名字]
 - 托盘图标暂时是 Windows 默认的程序图标。
 - 降噪 / 通透模式切换需要内核驱动，不在本版本范围内。
 - 耳机还被 iPhone 或 Mac 占用时，抢过来的速度由耳机固件决定，实测从约 2.5 秒到 6 秒以上不等。
+
+## 许可证 / License
+
+[GPL-3.0](LICENSE)
