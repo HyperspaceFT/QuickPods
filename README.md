@@ -42,7 +42,7 @@ Windows 的耳机音频往往由好几条驱动路径组成：标准蓝牙驱动
 cargo build --release
 ```
 
-产物是 `target\release\quickpods.exe`（约 300 KB），不需要安装任何运行时。在作者机器上，托盘常驻时私有内存约 3 MB。
+产物是 `target\release\quickpods.exe`（约 660 KB），不需要安装任何运行时。在作者机器上，托盘常驻时私有内存约 3 MB。
 
 ## 命令行诊断
 
