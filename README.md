@@ -23,6 +23,12 @@ Windows 的耳机音频往往由好几条驱动路径组成：标准蓝牙驱动
 
 测量过程和数据见 [probe/README.md](probe/README.md)。
 
+## 下载
+
+到 [Releases](https://github.com/HyperspaceFT/QuickPods/releases) 下载 `quickpods.exe`，直接运行即可，不需要安装。托盘图标是彩色表示已连接，灰色表示未连接。
+
+程序没有代码签名，第一次运行时 Windows SmartScreen 可能会拦一下，点"更多信息 → 仍要运行"即可。介意的话可以按下面的方法自己编译。
+
 ## 构建
 
 需要 Rust（MSVC 工具链）和 Windows 11 SDK。
@@ -46,7 +52,6 @@ quickpods --disconnect [名字]
 ## 已知限制
 
 - 同型号的 AirPods 靠得很近时，电量可能读到别人的：BLE 广播地址是加密的，要准确识别需要耳机的身份密钥，计划在后续版本实现。
-- 托盘图标暂时是 Windows 默认的程序图标。
 - 降噪 / 通透模式切换需要内核驱动，不在本版本范围内。
 - 耳机还被 iPhone 或 Mac 占用时，抢过来的速度由耳机固件决定，实测从约 2.5 秒到 6 秒以上不等。
 

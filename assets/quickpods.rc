@@ -1,0 +1,5 @@
+// Icon 1 is the exe / app icon and the tray icon while connected;
+// icon 2 is the tray icon while not connected. Regenerate both with
+// tools\make-icons.ps1.
+1 ICON "quickpods.ico"
+2 ICON "quickpods-off.ico"

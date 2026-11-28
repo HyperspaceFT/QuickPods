@@ -9,7 +9,7 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -122,7 +122,26 @@ struct App {
     battery: Option<(Battery, Instant)>,
     last_ad: Option<Instant>,
     busy: bool,
+    icon_on: HICON,
+    icon_off: HICON,
     _watcher: Option<ble::Watcher>,
+}
+
+/// Loads an icon embedded by build.rs (assets/quickpods.rc) at tray size.
+fn load_icon(instance: HINSTANCE, id: u16) -> HICON {
+    unsafe {
+        LoadImageW(
+            Some(instance),
+            PCWSTR(id as usize as *const u16),
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_DEFAULTCOLOR,
+        )
+        .map(|h| HICON(h.0))
+        .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+        .unwrap_or_default()
+    }
 }
 
 pub fn run() -> windows::core::Result<()> {
@@ -164,6 +183,8 @@ pub fn run() -> windows::core::Result<()> {
             battery: None,
             last_ad: None,
             busy: false,
+            icon_on: load_icon(instance.into(), 1),
+            icon_off: load_icon(instance.into(), 2),
             _watcher: None,
         };
         app.rediscover();
@@ -441,7 +462,7 @@ impl App {
         let mut nid = self.icon_data();
         nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         nid.uCallbackMessage = WM_TRAY;
-        nid.hIcon = unsafe { LoadIconW(None, IDI_APPLICATION).unwrap_or_default() };
+        nid.hIcon = self.current_icon();
         copy_wide(&mut nid.szTip, &self.tip());
         unsafe {
             let _ = Shell_NotifyIconW(NIM_ADD, &nid);
@@ -462,9 +483,15 @@ impl App {
         }
     }
 
+    /// Colored while stereo audio is connected, grey otherwise.
+    fn current_icon(&self) -> HICON {
+        if self.status.stereo { self.icon_on } else { self.icon_off }
+    }
+
     fn update_tip(&self) {
         let mut nid = self.icon_data();
-        nid.uFlags = NIF_TIP;
+        nid.uFlags = NIF_TIP | NIF_ICON;
+        nid.hIcon = self.current_icon();
         copy_wide(&mut nid.szTip, &self.tip());
         unsafe {
             let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
