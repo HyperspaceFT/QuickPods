@@ -1,0 +1,451 @@
+//! The settings window, opened from the tray menu. Plain Win32 controls keep
+//! it small. Every change applies at once (there is no OK / Cancel): the
+//! window posts it to the tray window, which owns the settings and saves them.
+
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicIsize, Ordering};
+
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    COLOR_GRAYTEXT, COLOR_WINDOW, CreateFontIndirectW, DT_CALCRECT, DT_NOPREFIX, DT_WORDBREAK, DeleteObject, DrawTextW,
+    GetDC, GetMonitorInfoW, GetSysColor, GetSysColorBrush, HDC, HFONT, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromPoint, ReleaseDC, SelectObject, SetBkColor, SetTextColor,
+};
+use windows::Win32::Foundation::COLORREF;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, SystemParametersInfoForDpi};
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{HSTRING, PCWSTR, w};
+
+use crate::settings::Language;
+
+/// Posted to the tray window when a setting changes: WPARAM is one of the
+/// SET_* ids, LPARAM the new value (0 / 1, or LANG_* for the language).
+pub const WM_SETTING: u32 = WM_APP + 10;
+pub const SET_AUTO_CONNECT: usize = 101;
+pub const SET_AUTO_PAUSE: usize = 102;
+pub const SET_LOW_BATTERY: usize = 103;
+pub const SET_AUTOSTART: usize = 104;
+pub const SET_LANGUAGE: usize = 105;
+const ID_LOG_FOLDER: usize = 106;
+
+/// Language values in the combo box, in this order, and in WM_SETTING.
+pub const LANGUAGES: [Language; 3] = [Language::System, Language::Chinese, Language::English];
+
+/// Current values, to fill the window when it opens.
+pub struct Values {
+    pub auto_connect: bool,
+    pub auto_pause: bool,
+    pub low_battery: bool,
+    pub autostart: bool,
+    pub language: Language,
+}
+
+#[derive(Clone, Copy)]
+enum Item {
+    Header(&'static str, &'static str),
+    Check(usize, &'static str, &'static str),
+    /// Grey explanation under the checkbox above it.
+    Note(&'static str, &'static str),
+    Language,
+    Footer,
+}
+
+const ITEMS: &[Item] = &[
+    Item::Header("连接", "Connection"),
+    Item::Check(SET_AUTO_CONNECT, "打开充电盒时自动连接", "Connect when the case opens"),
+    Item::Note(
+        "AirPods 离开 15 秒后再次出现时自动连接。正在给手机用的 AirPods 也会被连过来。",
+        "Connects when the AirPods show up after 15 s away. This also takes them from a phone that is using them.",
+    ),
+    Item::Header("播放", "Playback"),
+    Item::Check(SET_AUTO_PAUSE, "摘下耳机时暂停播放（实验性）", "Pause when an AirPod is removed (experimental)"),
+    Item::Note("戴回去后继续播放；两只都摘下时只暂停。AirPods 只及时报告正在广播的那一只，另一只常常延迟几十秒或检测不到。", "Resumes when you put it back; taking both out only pauses. AirPods report only the bud that is broadcasting promptly; the other is often tens of seconds late or missed."),
+    Item::Header("通知", "Notifications"),
+    Item::Check(SET_LOW_BATTERY, "低电量提醒", "Low battery alerts"),
+    Item::Note("耳机电量降到 20% 和 10% 时各提醒一次。", "One alert each at 20 % and 10 %."),
+    Item::Header("通用", "General"),
+    Item::Check(SET_AUTOSTART, "开机启动", "Start with Windows"),
+    Item::Language,
+    Item::Footer,
+];
+
+/// Client width and margins in DIPs.
+const WIDTH: i32 = 420;
+const MARGIN: i32 = 20;
+/// Notes line up with the checkbox text, not the box.
+const NOTE_INDENT: i32 = 22;
+
+const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0);
+
+static HWND_SETTINGS: AtomicIsize = AtomicIsize::new(0);
+
+thread_local! {
+    static WINDOW: RefCell<Option<Window>> = const { RefCell::new(None) };
+}
+
+struct Window {
+    hwnd: HWND,
+    tray: HWND,
+    zh: bool,
+    language: Language,
+    dpi: u32,
+    font: HFONT,
+    bold: HFONT,
+    /// One control per item; the language row and footer also have a second one.
+    controls: Vec<(Item, HWND, Option<HWND>)>,
+}
+
+/// Opens the window, or brings it forward when it is already open.
+pub fn open(tray: HWND, values: Values) {
+    unsafe {
+        let existing = HWND_SETTINGS.load(Ordering::SeqCst);
+        if existing != 0 {
+            let hwnd = HWND(existing as *mut _);
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = SetForegroundWindow(hwnd);
+            return;
+        }
+        let Ok(instance) = GetModuleHandleW(None) else { return };
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(wndproc),
+            hInstance: instance.into(),
+            hIcon: LoadIconW(Some(instance.into()), PCWSTR(1 as *const u16)).unwrap_or_default(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hbrBackground: GetSysColorBrush(COLOR_WINDOW),
+            lpszClassName: w!("QuickPodsSettings"),
+            ..Default::default()
+        };
+        RegisterClassW(&class); // fails harmlessly when already registered
+        let Ok(hwnd) = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("QuickPodsSettings"),
+            w!("QuickPods"),
+            STYLE,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            100,
+            100,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        ) else {
+            return;
+        };
+        HWND_SETTINGS.store(hwnd.0 as isize, Ordering::SeqCst);
+
+        let child = |class: PCWSTR, style: u32, id: usize| {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class,
+                PCWSTR::null(),
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(style),
+                0,
+                0,
+                0,
+                0,
+                Some(hwnd),
+                Some(HMENU(id as *mut _)),
+                Some(instance.into()),
+                None,
+            )
+            .unwrap_or_default()
+        };
+        const SS_NOPREFIX: u32 = 0x80;
+        let mut controls = Vec::new();
+        for &item in ITEMS {
+            let (first, second) = match item {
+                Item::Header(..) | Item::Note(..) => (child(w!("STATIC"), SS_NOPREFIX, 0), None),
+                Item::Check(id, ..) => (child(w!("BUTTON"), BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0, id), None),
+                Item::Language => (
+                    child(w!("STATIC"), SS_NOPREFIX, 0),
+                    Some(child(w!("COMBOBOX"), CBS_DROPDOWNLIST as u32 | WS_VSCROLL.0 | WS_TABSTOP.0, SET_LANGUAGE)),
+                ),
+                Item::Footer => (
+                    child(w!("STATIC"), SS_NOPREFIX, 0),
+                    Some(child(w!("BUTTON"), BS_PUSHBUTTON as u32 | WS_TABSTOP.0, ID_LOG_FOLDER)),
+                ),
+            };
+            if let Item::Check(id, ..) = item {
+                let on = match id {
+                    SET_AUTO_CONNECT => values.auto_connect,
+                    SET_AUTO_PAUSE => values.auto_pause,
+                    SET_LOW_BATTERY => values.low_battery,
+                    _ => values.autostart,
+                };
+                SendMessageW(first, BM_SETCHECK, Some(WPARAM(on as usize)), None);
+            }
+            controls.push((item, first, second));
+        }
+
+        let mut window = Window {
+            hwnd,
+            tray,
+            zh: values.language.is_chinese(),
+            language: values.language,
+            dpi: 0,
+            font: HFONT::default(),
+            bold: HFONT::default(),
+            controls,
+        };
+        window.apply_texts();
+        window.layout(None);
+        window.center();
+        WINDOW.with(|w| *w.borrow_mut() = Some(window));
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+/// Lets Tab, arrow keys and Esc work in the window; call from the message loop.
+pub fn is_dialog_message(msg: &MSG) -> bool {
+    let raw = HWND_SETTINGS.load(Ordering::SeqCst);
+    raw != 0 && unsafe { IsDialogMessageW(HWND(raw as *mut _), msg) }.as_bool()
+}
+
+impl Window {
+    fn t(&self, zh: &'static str, en: &'static str) -> &'static str {
+        if self.zh { zh } else { en }
+    }
+
+    fn apply_texts(&self) {
+        unsafe {
+            let _ = SetWindowTextW(self.hwnd, &HSTRING::from(self.t("QuickPods 设置", "QuickPods Settings")));
+            for &(item, first, second) in &self.controls {
+                let text = match item {
+                    Item::Header(zh, en) | Item::Check(_, zh, en) | Item::Note(zh, en) => self.t(zh, en).to_string(),
+                    Item::Language => self.t("语言", "Language").to_string(),
+                    Item::Footer => format!("{} {}", self.t("版本", "Version"), env!("CARGO_PKG_VERSION")),
+                };
+                let _ = SetWindowTextW(first, &HSTRING::from(text));
+                match (item, second) {
+                    (Item::Language, Some(combo)) => {
+                        SendMessageW(combo, CB_RESETCONTENT, None, None);
+                        for label in [self.t("跟随系统", "Follow Windows"), "中文", "English"] {
+                            let label = HSTRING::from(label);
+                            SendMessageW(combo, CB_ADDSTRING, None, Some(LPARAM(label.as_ptr() as isize)));
+                        }
+                        let index = LANGUAGES.iter().position(|l| *l == self.language).unwrap_or(0);
+                        SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(index)), None);
+                    }
+                    (Item::Footer, Some(button)) => {
+                        let _ = SetWindowTextW(button, &HSTRING::from(self.t("打开日志文件夹", "Open log folder")));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Fonts for the window's DPI: the system message font, and a bold one for headers.
+    fn update_fonts(&mut self) {
+        unsafe {
+            let mut metrics = NONCLIENTMETRICSW { cbSize: size_of::<NONCLIENTMETRICSW>() as u32, ..Default::default() };
+            let _ = SystemParametersInfoForDpi(
+                SPI_GETNONCLIENTMETRICS.0,
+                metrics.cbSize,
+                Some(&mut metrics as *mut _ as *mut _),
+                0,
+                self.dpi,
+            );
+            let mut bold = metrics.lfMessageFont;
+            bold.lfWeight = 600;
+            let (old_font, old_bold) = (self.font, self.bold);
+            self.font = CreateFontIndirectW(&metrics.lfMessageFont);
+            self.bold = CreateFontIndirectW(&bold);
+            for font in [old_font, old_bold] {
+                if !font.is_invalid() {
+                    let _ = DeleteObject(font.into());
+                }
+            }
+        }
+    }
+
+    /// Height in px of `text` wrapped to `width` px in the normal font.
+    fn text_height(&self, hwnd: HWND, width: i32) -> i32 {
+        unsafe {
+            let len = GetWindowTextLengthW(hwnd);
+            let mut buffer = vec![0u16; len as usize + 1];
+            GetWindowTextW(hwnd, &mut buffer);
+            buffer.truncate(len as usize);
+            let dc: HDC = GetDC(Some(self.hwnd));
+            let old = SelectObject(dc, self.font.into());
+            let mut rect = RECT { left: 0, top: 0, right: width, bottom: 0 };
+            DrawTextW(dc, &mut buffer, &mut rect, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+            SelectObject(dc, old);
+            ReleaseDC(Some(self.hwnd), dc);
+            rect.bottom
+        }
+    }
+
+    /// Positions every control for the current DPI and sizes the window to
+    /// fit. `suggested` is the rectangle from WM_DPICHANGED.
+    fn layout(&mut self, suggested: Option<RECT>) {
+        unsafe {
+            let dpi = GetDpiForWindow(self.hwnd).max(96);
+            if dpi != self.dpi {
+                self.dpi = dpi;
+                self.update_fonts();
+            }
+            let px = |dip: i32| dip * dpi as i32 / 96;
+            let (margin, width) = (px(MARGIN), px(WIDTH));
+            let inner = width - 2 * margin;
+            let place = |hwnd: HWND, x: i32, y: i32, w: i32, h: i32, font: HFONT| {
+                let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+                SendMessageW(hwnd, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+            };
+            let mut y = px(14);
+            for (index, &(item, first, second)) in self.controls.iter().enumerate() {
+                match item {
+                    Item::Header(..) => {
+                        if index > 0 {
+                            y += px(14);
+                        }
+                        place(first, margin, y, inner, px(20), self.bold);
+                        y += px(26);
+                    }
+                    Item::Check(..) => {
+                        place(first, margin, y, inner, px(22), self.font);
+                        y += px(24);
+                    }
+                    Item::Note(..) => {
+                        let w = inner - px(NOTE_INDENT);
+                        SendMessageW(first, WM_SETFONT, Some(WPARAM(self.font.0 as usize)), Some(LPARAM(0)));
+                        let h = self.text_height(first, w);
+                        place(first, margin + px(NOTE_INDENT), y, w, h, self.font);
+                        y += h + px(6);
+                    }
+                    Item::Language => {
+                        place(first, margin, y + px(4), px(90), px(20), self.font);
+                        if let Some(combo) = second {
+                            // A combo box's height includes its drop-down list.
+                            place(combo, margin + px(96), y, px(180), px(160), self.font);
+                        }
+                        y += px(32);
+                    }
+                    Item::Footer => {
+                        y += px(18);
+                        place(first, margin, y + px(6), px(180), px(20), self.font);
+                        if let Some(button) = second {
+                            place(button, width - margin - px(150), y, px(150), px(30), self.font);
+                        }
+                        y += px(30);
+                    }
+                }
+            }
+            let mut frame = RECT { left: 0, top: 0, right: width, bottom: y + px(18) };
+            let _ = AdjustWindowRectExForDpi(&mut frame, STYLE, false, WINDOW_EX_STYLE(0), dpi);
+            let (w, h) = (frame.right - frame.left, frame.bottom - frame.top);
+            match suggested {
+                Some(r) => {
+                    let _ = SetWindowPos(self.hwnd, None, r.left, r.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                None => {
+                    let _ = SetWindowPos(self.hwnd, None, 0, 0, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE);
+                }
+            }
+        }
+    }
+
+    /// Centers the window on the monitor under the mouse pointer.
+    fn center(&self) {
+        unsafe {
+            let mut cursor = POINT::default();
+            let _ = GetCursorPos(&mut cursor);
+            let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let _ = GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST), &mut info);
+            let mut rect = RECT::default();
+            let _ = GetWindowRect(self.hwnd, &mut rect);
+            let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+            let work = info.rcWork;
+            let (x, y) = (work.left + (work.right - work.left - w) / 2, work.top + (work.bottom - work.top - h) / 2);
+            let _ = SetWindowPos(self.hwnd, None, x, y, 0, 0, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE);
+        }
+    }
+
+    fn on_command(&mut self, id: usize, code: u32) {
+        unsafe {
+            match id {
+                SET_AUTO_CONNECT | SET_AUTO_PAUSE | SET_LOW_BATTERY | SET_AUTOSTART if code == BN_CLICKED => {
+                    let Some(&(_, button, _)) = self.controls.iter().find(|(item, ..)| matches!(item, Item::Check(i, ..) if *i == id)) else {
+                        return;
+                    };
+                    let on = SendMessageW(button, BM_GETCHECK, None, None).0 == 1;
+                    let _ = PostMessageW(Some(self.tray), WM_SETTING, WPARAM(id), LPARAM(on as isize));
+                }
+                SET_LANGUAGE if code == CBN_SELCHANGE => {
+                    let Some(combo) = self.controls.iter().find_map(|(item, _, second)| matches!(item, Item::Language).then_some(*second).flatten())
+                    else {
+                        return;
+                    };
+                    let index = SendMessageW(combo, CB_GETCURSEL, None, None).0;
+                    let Some(&language) = LANGUAGES.get(index as usize) else { return };
+                    self.language = language;
+                    self.zh = language.is_chinese();
+                    self.apply_texts();
+                    self.layout(None);
+                    let _ = PostMessageW(Some(self.tray), WM_SETTING, WPARAM(SET_LANGUAGE), LPARAM(index));
+                }
+                ID_LOG_FOLDER if code == BN_CLICKED => {
+                    if let Some(dir) = std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("QuickPods")) {
+                        let _ = std::fs::create_dir_all(&dir);
+                        ShellExecuteW(Some(self.hwnd), w!("open"), &HSTRING::from(dir.as_os_str()), None, None, SW_SHOWNORMAL);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn is_note(&self, hwnd: HWND) -> bool {
+        self.controls.iter().any(|&(item, first, _)| matches!(item, Item::Note(..)) && first == hwnd)
+    }
+}
+
+fn with_window<R>(f: impl FnOnce(&mut Window) -> R) -> Option<R> {
+    WINDOW.with(|cell| cell.try_borrow_mut().ok().and_then(|mut w| w.as_mut().map(f)))
+}
+
+extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_COMMAND => {
+                let (id, code) = (wparam.0 & 0xFFFF, (wparam.0 >> 16) as u32 & 0xFFFF);
+                if id == IDCANCEL.0 as usize {
+                    // Esc, through IsDialogMessage.
+                    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                } else {
+                    with_window(|w| w.on_command(id, code));
+                }
+                return LRESULT(0);
+            }
+            WM_CTLCOLORSTATIC => {
+                let dc = HDC(wparam.0 as *mut _);
+                let control = HWND(lparam.0 as *mut _);
+                if with_window(|w| w.is_note(control)).unwrap_or(false) {
+                    SetTextColor(dc, COLORREF(GetSysColor(COLOR_GRAYTEXT)));
+                }
+                SetBkColor(dc, COLORREF(GetSysColor(COLOR_WINDOW)));
+                return LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize);
+            }
+            WM_DPICHANGED => {
+                let suggested = *(lparam.0 as *const RECT);
+                with_window(|w| w.layout(Some(suggested)));
+                return LRESULT(0);
+            }
+            WM_DESTROY => {
+                HWND_SETTINGS.store(0, Ordering::SeqCst);
+                if let Some(Some(window)) = WINDOW.with(|cell| cell.try_borrow_mut().ok().map(|mut w| w.take())) {
+                    for font in [window.font, window.bold] {
+                        let _ = DeleteObject(font.into());
+                    }
+                }
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}

@@ -8,14 +8,18 @@ Fast AirPods connect / disconnect and battery levels from the Windows tray.
 > 本项目的代码基本由 AI（Claude Code）编写。驱动行为和连接耗时都在真机上实测过，测量过程见 [probe/README.md](probe/README.md)。
 > This project was written largely by AI (Claude Code); driver behaviour and timings were measured on real hardware.
 
-> 早期版本（0.1）。目前只在作者的一台机器上验证过：ASUS ROG Flow X16 + Intel AX211 + AirPods Pro 3。
+> 早期版本（0.2）。目前只在作者的一台机器上验证过：ASUS ROG Flow X16 + Intel AX211 + AirPods Pro 3。
 
 ## 功能
 
-- **左键托盘图标**：连接或断开当前耳机。连接成功后弹出通知，显示用了多少秒。
-- **右键托盘图标**：选择耳机、查看连接状态和电量、开关"打开充电盒时自动连接"和"开机启动"、退出。
-- **电量**：读取 AirPods 的 BLE 广播（左耳、右耳、充电盒，⚡ 表示正在充电）。只采信信号强于 -70 dBm 的广播，以免读到旁人的 AirPods。
+- **左键托盘图标**：连接或断开当前耳机。
+- **通知卡片**：连接、断开和电量低时，从托盘图标（图标被收起时从"^"）弹出一张卡片，显示耳机名称、用时和电量圆环：两只都拿出时显示这一对，放回充电盒时显示充电盒和这一对，只拿出一只时显示那一只。专注模式或全屏时改用系统通知；关闭了 Windows 的"动画效果"时不播放动画。
+- **右键托盘图标**：选择耳机、查看连接状态和电量、打开设置、退出。
+- **设置**：打开充电盒时自动连接、摘下耳机时暂停播放（实验性）、低电量提醒、开机启动、界面语言（跟随系统 / 中文 / English）。
+- **电量**：读取 AirPods 的 BLE 广播（左耳、右耳、充电盒，⚡ 表示正在充电）。附近有同型号的 AirPods 时，按信号强度和电量读数认出自己的这一副。
+- **低电量提醒**（默认开启）：耳机电量降到 20% 和 10% 时各提醒一次。
 - **打开充电盒时自动连接**（默认关闭）：耳机消失 15 秒以上后再次出现（开盖或取出），就自动连接。默认关闭，因为它也会把正在给手机用的 AirPods 抢过来。
+- **摘下耳机时暂停播放**（实验性，默认关闭）：通过 Windows 的媒体控制暂停正在播放的应用，戴回后继续。限制见下文。
 
 ## 为什么比"设置"快
 
@@ -42,16 +46,19 @@ cargo build --release
 ## 命令行诊断
 
 ```powershell
-quickpods --diag                 # 列出耳机、驱动路径、状态，并监听 10 秒 BLE 电量广播
+quickpods --diag [秒数]          # 列出耳机、驱动路径、状态，并监听 BLE 电量广播（默认 10 秒）
 quickpods --connect [名字]        # 连接并打印出声用时
 quickpods --disconnect [名字]
 ```
 
-反馈问题时请附上 `--diag` 的输出。
+反馈问题时请附上 `--diag` 的输出。日志在 `%LOCALAPPDATA%\QuickPods\quickpods.log`，设置窗口里有"打开日志文件夹"按钮。
+
+开发用的示例：`cargo run --release --example popup_preview -- cards.png` 把各种通知卡片渲染成图片（`--live` 直接在屏幕上弹出）；`cargo run --example ble_raw -- 60` 打印附近所有 Apple BLE 广播（含附近设备的地址，录到的内容不要提交）。
 
 ## 已知限制
 
-- 同型号的 AirPods 靠得很近时，电量可能读到别人的：BLE 广播地址是加密的，要准确识别需要耳机的身份密钥，计划在后续版本实现。
+- 同型号的 AirPods 靠得很近时，仍可能偶尔读到别人的：BLE 广播里没有不靠 Apple 密钥就能读出的身份信息，QuickPods 只能根据信号强度和电量读数推断哪一副是你的。
+- 摘下检测不可靠：同一时间只有一只耳机在广播，它会立刻报告自己的摘戴，但另一只的状态常常延迟几十秒甚至不报。iPhone 用的是另一条专用连接，Windows 的公开接口打不开，所以"摘下耳机时暂停播放"标为实验性、默认关闭。
 - 降噪 / 通透模式切换需要内核驱动，不在本版本范围内。
 - 耳机还被 iPhone 或 Mac 占用时，抢过来的速度由耳机固件决定，实测从约 2.5 秒到 6 秒以上不等。
 

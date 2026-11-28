@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 
 use windows::Win32::Foundation::ERROR_SUCCESS;
+use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ, RRF_RT_REG_SZ, RegCloseKey, RegDeleteValueW,
     RegGetValueW, RegOpenKeyExW, RegSetValueExW,
@@ -13,13 +14,43 @@ use windows::core::{HSTRING, w};
 const RUN_KEY: windows::core::PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: windows::core::PCWSTR = w!("QuickPods");
 
-#[derive(Clone, Debug, Default)]
+/// Language of the tray menu, notifications and settings window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Language {
+    /// Chinese when the Windows display language is Chinese, else English.
+    System,
+    Chinese,
+    English,
+}
+
+impl Language {
+    pub fn is_chinese(self) -> bool {
+        match self {
+            Language::System => (unsafe { GetUserDefaultUILanguage() } & 0x3FF) == 0x04, // LANG_CHINESE
+            Language::Chinese => true,
+            Language::English => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct Settings {
     /// Bluetooth address of the headset the tray icon controls.
     pub device: Option<u64>,
     /// Connect when the case lid is opened nearby (off by default: it would
     /// also take the AirPods away from a phone that is using them).
     pub auto_connect: bool,
+    /// Pause playback when a bud is taken out of an ear, resume when it goes back.
+    pub auto_pause: bool,
+    /// Notify when a bud in use drops to 20 % and to 10 %.
+    pub low_battery: bool,
+    pub language: Language,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { device: None, auto_connect: false, auto_pause: false, low_battery: true, language: Language::System }
+    }
 }
 
 fn path() -> Option<PathBuf> {
@@ -35,6 +66,15 @@ impl Settings {
             match key.trim() {
                 "device" => s.device = u64::from_str_radix(value.trim(), 16).ok(),
                 "auto_connect" => s.auto_connect = value.trim() == "1",
+                "auto_pause" => s.auto_pause = value.trim() == "1",
+                "low_battery" => s.low_battery = value.trim() == "1",
+                "language" => {
+                    s.language = match value.trim() {
+                        "zh" => Language::Chinese,
+                        "en" => Language::English,
+                        _ => Language::System,
+                    }
+                }
                 _ => {}
             }
         }
@@ -51,6 +91,14 @@ impl Settings {
             text.push_str(&format!("device={d:012x}\n"));
         }
         text.push_str(&format!("auto_connect={}\n", self.auto_connect as u8));
+        text.push_str(&format!("auto_pause={}\n", self.auto_pause as u8));
+        text.push_str(&format!("low_battery={}\n", self.low_battery as u8));
+        let language = match self.language {
+            Language::System => "system",
+            Language::Chinese => "zh",
+            Language::English => "en",
+        };
+        text.push_str(&format!("language={language}\n"));
         let _ = std::fs::write(p, text);
     }
 }

@@ -10,7 +10,6 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
@@ -21,9 +20,15 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::audio::{AudioStack, ConnectError, Headset, Status};
-use crate::ble::{self, Battery, PodsAdvertisement};
+use crate::autopause::AutoPause;
+use crate::ble::{self, Battery, PodsAdvertisement, Senders, Wear};
 use crate::log::log;
-use crate::settings::{self, Settings};
+use crate::media;
+use crate::popup::{self, Content, Glyph, Ring};
+use crate::settings::{self, Language, Settings};
+use crate::settings_window::{
+    self, SET_AUTO_CONNECT, SET_AUTO_PAUSE, SET_AUTOSTART, SET_LANGUAGE, SET_LOW_BATTERY, WM_SETTING,
+};
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_BLE: u32 = WM_APP + 2;
@@ -38,12 +43,24 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(40);
 const ABSENCE: Duration = Duration::from_secs(15);
 /// Ignore advertisements weaker than this (someone else's AirPods nearby).
 const MIN_RSSI: i16 = -70;
+/// While connected, buds in the ears read about -70 to -76 (the head is in the
+/// way), so their broadcasts need a looser limit to follow wear and battery.
+const MIN_RSSI_CONNECTED: i16 = -85;
 /// Battery readings older than this are not shown.
 const BATTERY_MAX_AGE: Duration = Duration::from_secs(600);
+/// "One bud out" is believed only after the case has said so for this long.
+const ONE_OUT_SETTLE: Duration = Duration::from_secs(20);
+/// Cards show batteries only from a reading this recent.
+const CARD_BATTERY_AGE: Duration = Duration::from_secs(60);
+/// Battery levels (percent) that each get one notification on the way down.
+const LOW_LEVELS: [u8; 2] = [20, 10];
+/// Above this, low-battery notifications are armed again,
+const LOW_REARM: u8 = 30;
+/// but not sooner than this after the last one.
+const LOW_COOLDOWN: Duration = Duration::from_secs(30 * 60);
 
 const ID_TOGGLE: usize = 1;
-const ID_AUTO_CONNECT: usize = 2;
-const ID_AUTOSTART: usize = 3;
+const ID_SETTINGS: usize = 2;
 const ID_EXIT: usize = 9;
 const ID_DEVICE_BASE: usize = 100;
 
@@ -122,8 +139,22 @@ struct App {
     headsets: Vec<Headset>,
     settings: Settings,
     status: Status,
+    /// The headset `status` was read from.
+    status_for: Option<u64>,
     battery: Option<(Battery, Instant)>,
     last_ad: Option<Instant>,
+    /// The headset the BLE state below belongs to.
+    tracked: Option<u64>,
+    /// Last status byte seen, to log changes.
+    last_status: Option<u8>,
+    wear: Option<Wear>,
+    auto_pause: AutoPause,
+    /// Lowest level already notified; 100 when none.
+    low_notified: u8,
+    low_notified_at: Option<Instant>,
+    senders: Senders,
+    /// Which buds report charging (in the case), and since when.
+    charging_since: Option<((bool, bool), Instant)>,
     busy: bool,
     icon_on: HICON,
     icon_off: HICON,
@@ -180,20 +211,30 @@ pub fn run() -> windows::core::Result<()> {
 
         let mut app = App {
             hwnd,
-            zh: GetUserDefaultUILanguage() & 0x3FF == 0x04, // LANG_CHINESE
+            zh: false,
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
             audio: AudioStack::new()?,
             headsets: Vec::new(),
             settings: Settings::load(),
             status: Status::default(),
+            status_for: None,
             battery: None,
             last_ad: None,
+            tracked: None,
+            last_status: None,
+            wear: None,
+            auto_pause: AutoPause::default(),
+            low_notified: 100,
+            low_notified_at: None,
+            senders: Senders::default(),
+            charging_since: None,
             busy: false,
             icon_on: load_icon(instance.into(), 1),
             icon_off: load_icon(instance.into(), 2),
             _watcher: None,
         };
         settings::refresh_autostart();
+        app.zh = app.settings.language.is_chinese();
         app.rediscover();
         app._watcher = ble::start(|ad| {
             if let Ok(mut ads) = ADS.lock() {
@@ -210,6 +251,9 @@ pub fn run() -> windows::core::Result<()> {
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if settings_window::is_dialog_message(&msg) {
+                continue;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -218,6 +262,7 @@ pub fn run() -> windows::core::Result<()> {
                 app.remove_icon();
             }
         });
+        popup::shutdown();
     }
     Ok(())
 }
@@ -247,7 +292,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         // borrowed; those messages fall through to DefWindowProc.
         let Ok(mut guard) = cell.try_borrow_mut() else { return false };
         let Some(app) = guard.as_mut() else { return false };
-        app.handle(msg, lparam)
+        app.handle(msg, wparam, lparam)
     });
     if handled { LRESULT(0) } else { unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) } }
 }
@@ -257,8 +302,9 @@ impl App {
         if self.zh { zh } else { en }
     }
 
-    fn handle(&mut self, msg: u32, lparam: LPARAM) -> bool {
+    fn handle(&mut self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
         match msg {
+            WM_SETTING => self.on_setting(wparam.0, lparam.0),
             WM_TRAY => match lparam.0 as u32 {
                 WM_LBUTTONUP => self.toggle(),
                 WM_RBUTTONUP => self.show_menu(),
@@ -292,15 +338,51 @@ impl App {
     }
 
     fn refresh_status(&mut self) {
-        let Some(headset) = self.selected().cloned() else {
-            self.status = Status::default();
-            self.update_tip();
-            return;
+        let headset = self.selected().cloned();
+        let status = match &headset {
+            Some(h) => self.audio.status(h).unwrap_or(self.status),
+            None => Status::default(),
         };
-        if let Ok(status) = self.audio.status(&headset) {
-            self.status = status;
+        let address = headset.as_ref().map(|h| h.address);
+        let dropped = self.status.stereo && !status.stereo;
+        // A pause from before a disconnect must not resume after a reconnect.
+        if dropped {
+            self.auto_pause.reset();
         }
+        // The same headset losing its audio; not a switch to another headset,
+        // and not a blip in the middle of connecting.
+        let disconnected = dropped && self.status_for == address && !self.busy;
+        self.status = status;
+        self.status_for = address;
         self.update_tip();
+        if let Some(h) = headset.filter(|_| disconnected) {
+            self.on_disconnected(&h.name);
+        }
+    }
+
+    /// Audio went away: the buds were put in the case, went out of range, or
+    /// were disconnected from the menu. The last broadcasts before the lid
+    /// closed still hold the case's battery.
+    fn on_disconnected(&self, name: &str) {
+        log("audio disconnected");
+        let battery = self.recent_battery();
+        let in_case = battery.is_some_and(|b| b.charging_left && b.charging_right);
+        let subtitle = match (self.zh, in_case) {
+            (true, true) => "已断开 · 已放回充电盒",
+            (true, false) => "已断开",
+            (false, true) => "Disconnected · in the case",
+            (false, false) => "Disconnected",
+        };
+        let text = if self.zh { format!("{name} 已断开") } else { format!("{name} disconnected") };
+        let rings = battery.map(|b| rings(&b, self.one_out_settled())).unwrap_or_default();
+        let card = Content { title: name.to_string(), subtitle: subtitle.to_string(), rings };
+        self.notify(&card, "QuickPods", &text);
+    }
+
+    /// Only a reading from around now: an older one may be from before the
+    /// buds left (or went back into) the case.
+    fn recent_battery(&self) -> Option<Battery> {
+        self.battery.filter(|(_, seen)| seen.elapsed() <= CARD_BATTERY_AGE).map(|(b, _)| b)
     }
 
     fn toggle(&mut self) {
@@ -330,12 +412,15 @@ impl App {
         let name = self.selected().map(|h| h.name.clone()).unwrap_or_default();
         match result {
             Some(OpResult::Connected(took)) => {
-                let text = if self.zh {
-                    format!("{name} 已连接（{:.1} 秒）", took.as_secs_f32())
+                let secs = took.as_secs_f32();
+                let (subtitle, text) = if self.zh {
+                    (format!("已连接 · 用时 {secs:.1} 秒"), format!("{name} 已连接（{secs:.1} 秒）"))
                 } else {
-                    format!("{name} connected ({:.1} s)", took.as_secs_f32())
+                    (format!("Connected · {secs:.1} s"), format!("{name} connected ({secs:.1} s)"))
                 };
-                self.balloon("QuickPods", &text);
+                let rings = self.recent_battery().map(|b| rings(&b, self.one_out_settled())).unwrap_or_default();
+                let card = Content { title: name.clone(), subtitle, rings };
+                self.notify(&card, "QuickPods", &text);
             }
             Some(OpResult::ConnectFailed(why)) => {
                 let title = self.t("连接失败", "Could not connect");
@@ -363,16 +448,52 @@ impl App {
     fn on_advertisements(&mut self) {
         let ads: Vec<PodsAdvertisement> = ADS.lock().map(|mut a| std::mem::take(&mut *a)).unwrap_or_default();
         let Some(headset) = self.selected().cloned() else { return };
+        // Also catches the selection changing by itself (a pairing removed).
+        if self.tracked != Some(headset.address) {
+            self.tracked = Some(headset.address);
+            self.forget_device();
+        }
         let Some(pid) = headset.pid else { return };
         let mut appeared = false;
-        for ad in ads.into_iter().filter(|a| a.model == pid && a.rssi >= MIN_RSSI) {
+        let mut matched = false;
+        let mut wear_change = None;
+        let min_rssi = if self.status.stereo { MIN_RSSI_CONNECTED } else { MIN_RSSI };
+        for ad in ads.into_iter().filter(|a| a.model == pid) {
+            // Other people's AirPods of the same model are ignored.
+            let ours = self.senders.accept(&ad);
+            if !ours || ad.rssi < min_rssi {
+                continue;
+            }
+            matched = true;
             if self.last_ad.is_none_or(|t| ad.seen.duration_since(t) > ABSENCE) {
                 appeared = true;
             }
             self.last_ad = Some(ad.seen);
             self.battery = Some((ad.battery, ad.seen));
+            let charging = (ad.battery.charging_left, ad.battery.charging_right);
+            if self.charging_since.is_none_or(|(was, _)| was != charging) {
+                self.charging_since = Some((charging, ad.seen));
+            }
+            if self.last_status != Some(ad.status) {
+                log(format!(
+                    "status {:02X}: in ear L {} R {}, rssi {}, {:?}",
+                    ad.status, ad.wear.left, ad.wear.right, ad.rssi, ad.battery
+                ));
+                self.last_status = Some(ad.status);
+            }
+            if let Some(before) = self.wear.filter(|w| *w != ad.wear) {
+                wear_change = Some((wear_change.map_or(before, |(first, _)| first), ad.wear));
+            }
+            self.wear = Some(ad.wear);
         }
         self.update_tip();
+        // Changes that cancel out within one batch (A -> B -> A) are no change.
+        if let Some((before, now)) = wear_change.filter(|(before, now)| before != now) {
+            self.on_wear(before, now);
+        }
+        if let Some((battery, _)) = self.battery.filter(|_| matched) {
+            self.check_battery(&battery, &headset.name);
+        }
         if appeared {
             log(format!(
                 "advertisement: {} appeared (auto-connect {}, busy {}, stereo {})",
@@ -382,6 +503,80 @@ impl App {
         if appeared && self.settings.auto_connect && !self.busy && !self.status.stereo {
             self.toggle();
         }
+    }
+
+    /// Pauses and resumes playback as buds come out and go back in; the rules
+    /// are in autopause.rs.
+    fn on_wear(&mut self, before: Wear, now: Wear) {
+        let (was, is) = (before.count(), now.count());
+        log(format!("in ear: {was} -> {is} (stereo {}, auto-pause {})", self.status.stereo, self.settings.auto_pause));
+        if !self.settings.auto_pause || !self.status.stereo {
+            self.auto_pause.reset();
+            return;
+        }
+        if let Some(request) = self.auto_pause.on_wear(was, is, Instant::now()) {
+            media::send(request);
+        }
+    }
+
+    /// Drops what was learned from the previous headset's broadcasts.
+    fn forget_device(&mut self) {
+        self.battery = None;
+        self.last_ad = None;
+        self.last_status = None;
+        self.wear = None;
+        self.low_notified = 100;
+        self.low_notified_at = None;
+        self.senders.clear();
+        self.charging_since = None;
+        self.auto_pause.reset();
+    }
+
+    /// One notification at each of LOW_LEVELS as a bud that is not charging
+    /// runs down; armed again once it is back above LOW_REARM.
+    fn check_battery(&mut self, battery: &Battery, name: &str) {
+        if !self.settings.low_battery || !self.status.stereo {
+            return;
+        }
+        let buds = [(battery.left, battery.charging_left), (battery.right, battery.charging_right)];
+        // Charged back up in the case counts as well as running above it.
+        let charged = buds.iter().any(|&(level, charging)| charging && level.is_some_and(|l| l > LOW_REARM));
+        let level = buds.into_iter().filter_map(|(level, charging)| level.filter(|_| !charging)).min();
+        if charged || level.is_some_and(|l| l > LOW_REARM) {
+            if self.low_notified_at.is_none_or(|t| t.elapsed() > LOW_COOLDOWN) {
+                self.low_notified = 100;
+            }
+            return;
+        }
+        let Some(level) = level else { return };
+        let Some(&crossed) = LOW_LEVELS.iter().filter(|&&t| level <= t && t < self.low_notified).min() else { return };
+        self.low_notified = crossed;
+        self.low_notified_at = Some(Instant::now());
+        log(format!("low battery: {level} %"));
+        let title = self.t("AirPods 电量低", "AirPods battery low");
+        let text = if self.zh { format!("{name} 剩余 {level}%") } else { format!("{name}: {level}% left") };
+        let subtitle = if self.zh { format!("电量低 · 剩余 {level}%") } else { format!("Battery low · {level}% left") };
+        let card = Content { title: name.to_string(), subtitle, rings: rings(battery, self.one_out_settled()) };
+        self.notify(&card, title, &text);
+    }
+
+    /// Whether "one bud charging, the other not" has held long enough to mean
+    /// one bud is out. Taking both out of the case reads like that for several
+    /// seconds, because the case reports the second bud late.
+    fn one_out_settled(&self) -> bool {
+        self.charging_since.is_some_and(|(_, since)| since.elapsed() >= ONE_OUT_SETTLE)
+    }
+
+    /// The animated card from the tray icon; Windows' own notification when the
+    /// card should not or cannot be shown (Focus, full screen, no compositor).
+    fn notify(&self, card: &Content, title: &str, text: &str) {
+        if popup::can_show() {
+            match popup::show(self.hwnd, card) {
+                Ok(()) => return,
+                Err(e) => log(format!("card failed: {}", e.message())),
+            }
+        }
+        self.balloon(title, text);
     }
 
     fn show_menu(&mut self) {
@@ -409,9 +604,7 @@ impl App {
             let grayed = if self.busy || self.headsets.is_empty() { MF_GRAYED } else { MF_ENABLED };
             let _ = AppendMenuW(menu, MF_STRING | grayed, ID_TOGGLE, &HSTRING::from(toggle));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let check = |on: bool| if on { MF_STRING | MF_CHECKED } else { MF_STRING };
-            let _ = AppendMenuW(menu, check(self.settings.auto_connect), ID_AUTO_CONNECT, &HSTRING::from(self.t("打开充电盒时自动连接", "Connect when the case opens")));
-            let _ = AppendMenuW(menu, check(settings::autostart_enabled()), ID_AUTOSTART, &HSTRING::from(self.t("开机启动", "Start with Windows")));
+            let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, &HSTRING::from(self.t("设置…", "Settings…")));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, ID_EXIT, &HSTRING::from(self.t("退出", "Exit")));
 
@@ -425,14 +618,40 @@ impl App {
         }
     }
 
+    /// A change made in the settings window.
+    fn on_setting(&mut self, id: usize, value: isize) {
+        let on = value != 0;
+        match id {
+            SET_AUTO_CONNECT => self.settings.auto_connect = on,
+            SET_AUTO_PAUSE => {
+                self.settings.auto_pause = on;
+                self.auto_pause.reset();
+            }
+            SET_LOW_BATTERY => self.settings.low_battery = on,
+            SET_AUTOSTART => return settings::set_autostart(on),
+            SET_LANGUAGE => {
+                self.settings.language = settings_window::LANGUAGES.get(value as usize).copied().unwrap_or(Language::System);
+                self.zh = self.settings.language.is_chinese();
+                self.update_tip();
+            }
+            _ => return,
+        }
+        self.settings.save();
+    }
+
     fn on_command(&mut self, cmd: usize) {
         match cmd {
             ID_TOGGLE => self.toggle(),
-            ID_AUTO_CONNECT => {
-                self.settings.auto_connect = !self.settings.auto_connect;
-                self.settings.save();
-            }
-            ID_AUTOSTART => settings::set_autostart(!settings::autostart_enabled()),
+            ID_SETTINGS => settings_window::open(
+                self.hwnd,
+                settings_window::Values {
+                    auto_connect: self.settings.auto_connect,
+                    auto_pause: self.settings.auto_pause,
+                    low_battery: self.settings.low_battery,
+                    autostart: settings::autostart_enabled(),
+                    language: self.settings.language,
+                },
+            ),
             // Quit here rather than in WM_DESTROY: this runs inside handle(),
             // so the WM_DESTROY that DestroyWindow sends finds APP borrowed and
             // goes to DefWindowProc, and the process would stay alive.
@@ -442,10 +661,14 @@ impl App {
                 PostQuitMessage(0);
             },
             c if c >= ID_DEVICE_BASE && c < ID_DEVICE_BASE + self.headsets.len() => {
-                self.settings.device = Some(self.headsets[c - ID_DEVICE_BASE].address);
+                let address = self.headsets[c - ID_DEVICE_BASE].address;
+                self.settings.device = Some(address);
                 self.settings.save();
-                self.battery = None;
-                self.last_ad = None;
+                // Picking the headset already in use keeps what is known about it.
+                if self.tracked != Some(address) {
+                    self.tracked = Some(address);
+                    self.forget_device();
+                }
                 self.refresh_status();
             }
             _ => {}
@@ -543,6 +766,28 @@ impl App {
     }
 }
 
+/// The battery rings a card shows. Buds charge only in the case, so: both
+/// charging means both are in the case (the case and the pair); one charging
+/// means the other is out (that bud), once that has `settled`; neither means
+/// both are out (the pair, at the lower of the two levels).
+fn rings(b: &Battery, settled: bool) -> Vec<Ring> {
+    let ring = |glyph, level, charging| Ring { glyph, level, charging };
+    match (b.left, b.right) {
+        (Some(l), Some(r)) => match (b.charging_left, b.charging_right) {
+            (true, true) => {
+                let case = b.case.map(|c| ring(Glyph::Case, c, b.charging_case));
+                case.into_iter().chain([ring(Glyph::Pair, l.min(r), true)]).collect()
+            }
+            (true, false) if settled => vec![ring(Glyph::Right, r, false)],
+            (false, true) if settled => vec![ring(Glyph::Left, l, false)],
+            _ => vec![ring(Glyph::Pair, l.min(r), false)],
+        },
+        (Some(l), None) => vec![ring(Glyph::Left, l, b.charging_left)],
+        (None, Some(r)) => vec![ring(Glyph::Right, r, b.charging_right)],
+        (None, None) => Vec::new(),
+    }
+}
+
 fn describe(e: &ConnectError) -> String {
     match e {
         ConnectError::NotSupported => "The Bluetooth audio driver did not accept the connect request.".into(),
@@ -559,4 +804,54 @@ fn copy_wide(dst: &mut [u16], text: &str) {
         n += 1;
     }
     dst[n] = 0;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn battery(left: Option<u8>, right: Option<u8>, case: Option<u8>, charging: (bool, bool)) -> Battery {
+        Battery { left, right, case, charging_left: charging.0, charging_right: charging.1, charging_case: false }
+    }
+
+    fn rings_of(b: &Battery) -> Vec<Ring> {
+        rings(b, true)
+    }
+
+    fn ring(glyph: Glyph, level: u8, charging: bool) -> Ring {
+        Ring { glyph, level, charging }
+    }
+
+    #[test]
+    fn both_out_shows_the_pair_at_the_lower_level() {
+        assert_eq!(rings_of(&battery(Some(80), Some(70), None, (false, false))), [ring(Glyph::Pair, 70, false)]);
+    }
+
+    #[test]
+    fn both_in_the_case_shows_case_and_pair() {
+        assert_eq!(
+            rings_of(&battery(Some(80), Some(70), Some(50), (true, true))),
+            [ring(Glyph::Case, 50, false), ring(Glyph::Pair, 70, true)]
+        );
+        // No case reading: just the pair.
+        assert_eq!(rings_of(&battery(Some(80), Some(70), None, (true, true))), [ring(Glyph::Pair, 70, true)]);
+    }
+
+    #[test]
+    fn one_out_shows_that_bud() {
+        assert_eq!(rings_of(&battery(Some(80), Some(70), Some(50), (true, false))), [ring(Glyph::Right, 70, false)]);
+        assert_eq!(rings_of(&battery(Some(80), Some(70), Some(50), (false, true))), [ring(Glyph::Left, 80, false)]);
+    }
+
+    #[test]
+    fn one_out_not_settled_shows_the_pair() {
+        assert_eq!(rings(&battery(Some(80), Some(70), Some(50), (true, false)), false), [ring(Glyph::Pair, 70, false)]);
+    }
+
+    #[test]
+    fn missing_levels() {
+        assert_eq!(rings_of(&battery(Some(40), None, None, (false, false))), [ring(Glyph::Left, 40, false)]);
+        assert_eq!(rings_of(&battery(None, Some(40), None, (false, true))), [ring(Glyph::Right, 40, true)]);
+        assert!(rings_of(&battery(None, None, Some(90), (false, false))).is_empty());
+    }
 }

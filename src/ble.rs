@@ -9,8 +9,16 @@
 //!   [8] lid  [9] color  [10..] encrypted payload
 //! Battery nibbles are 0-10 (x10 %), 15 when unknown. Status bit 0x20 tells
 //! which nibble belongs to which bud.
+//!
+//! In-ear detection reads status bits 0x02 and 0x08 as described by community
+//! reverse engineering (not by Apple). Every change of the status byte is
+//! logged so the mapping can be checked against real wear. Checked on AirPods
+//! Pro 3 (2026-11): the mapping holds, but only one bud broadcasts at a time.
+//! It reports its own state at once, while its bit for the other bud can stay
+//! stale for minutes, changing mostly when the broadcasting role moves.
 
-use std::time::Instant;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use windows::Devices::Bluetooth::Advertisement::{
     BluetoothLEAdvertisementReceivedEventArgs, BluetoothLEAdvertisementWatcher,
@@ -23,7 +31,7 @@ use windows::core::Ref;
 const APPLE_COMPANY_ID: u16 = 0x004C;
 const PROXIMITY_PAIRING: u8 = 0x07;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Battery {
     /// Percent, None when the bud or case does not report.
     pub left: Option<u8>,
@@ -34,11 +42,29 @@ pub struct Battery {
     pub charging_case: bool,
 }
 
+/// Which buds are in an ear.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Wear {
+    pub left: bool,
+    pub right: bool,
+}
+
+impl Wear {
+    pub fn count(self) -> u8 {
+        self.left as u8 + self.right as u8
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct PodsAdvertisement {
     pub model: u16,
     pub battery: Battery,
+    /// Raw status byte, kept for the log.
+    pub status: u8,
+    pub wear: Wear,
     pub rssi: i16,
+    /// Sender's Bluetooth address (random, changes every few minutes).
+    pub address: u64,
     pub seen: Instant,
 }
 
@@ -64,6 +90,87 @@ pub fn parse(data: &[u8]) -> Option<(u16, Battery)> {
             charging_case: flags & 0b0100 != 0,
         },
     ))
+}
+
+/// In-ear flags from the status byte: 0x02 for the bud sending the
+/// advertisement, 0x08 for the other one. Bit 0x20 set means the sender is the
+/// left bud, the same bit that orders the battery nibbles in `parse`.
+pub fn wear(status: u8) -> Wear {
+    let (this, other) = (status & 0x02 != 0, status & 0x08 != 0);
+    if status & 0x20 != 0 { Wear { left: this, right: other } } else { Wear { left: other, right: this } }
+}
+
+/// Tells the user's own AirPods from other pairs of the same model nearby.
+/// Advertisements carry no identity that can be read without Apple's keys,
+/// and each bud sends from its own address, which changes every few minutes.
+/// So senders are trusted by evidence:
+/// - with nobody trusted, the strongest sender is (the pair being worn, or the
+///   case just opened, is normally much closer than anyone else's);
+/// - a new address is trusted when it reports the same battery levels as the
+///   trusted pair (the other bud, or a new address after rotation);
+/// - a sender clearly stronger than the trusted pair takes over (the user's
+///   case opened at the desk while another pair had been followed).
+///
+/// Signal alone is not enough: worn buds read anywhere from -45 to -80 dBm,
+/// which overlaps another pair a few metres away.
+#[derive(Default)]
+pub struct Senders {
+    seen: HashMap<u64, Sender>,
+    /// Last battery reading from a trusted sender.
+    battery: Option<Battery>,
+}
+
+struct Sender {
+    /// Smoothed RSSI, so that one strong or weak reading does not decide.
+    rssi: f32,
+    last: Instant,
+    trusted: bool,
+}
+
+impl Senders {
+    /// How much stronger than the trusted pair another sender must be to take over.
+    const TAKEOVER: f32 = 8.0;
+    /// Senders quiet for this long are forgotten (addresses rotate).
+    const FORGET: Duration = Duration::from_secs(30);
+
+    pub fn accept(&mut self, ad: &PodsAdvertisement) -> bool {
+        let at = ad.seen;
+        self.seen.retain(|_, s| at.saturating_duration_since(s.last) < Self::FORGET);
+        let sender = self.seen.entry(ad.address).or_insert(Sender { rssi: ad.rssi as f32, last: at, trusted: false });
+        sender.rssi = 0.7 * sender.rssi + 0.3 * ad.rssi as f32;
+        sender.last = at;
+        let (rssi, trusted) = (sender.rssi, sender.trusted);
+        let best_trusted = self.seen.values().filter(|s| s.trusted).map(|s| s.rssi).reduce(f32::max);
+        let accept = trusted
+            || match best_trusted {
+                None => self.seen.values().all(|s| s.rssi <= rssi),
+                Some(best) if rssi >= best + Self::TAKEOVER => {
+                    self.seen.values_mut().for_each(|s| s.trusted = false);
+                    true
+                }
+                Some(_) => self.battery.is_some_and(|b| same_battery(&b, &ad.battery)),
+            };
+        if accept {
+            if let Some(sender) = self.seen.get_mut(&ad.address) {
+                sender.trusted = true;
+            }
+            self.battery = Some(ad.battery);
+        }
+        accept
+    }
+
+    pub fn clear(&mut self) {
+        self.seen.clear();
+        self.battery = None;
+    }
+}
+
+/// Both readings name at least one bud, and every bud both name is within a
+/// few percent (levels come in steps of 10).
+fn same_battery(a: &Battery, b: &Battery) -> bool {
+    let pairs = [(a.left, b.left), (a.right, b.right)];
+    let both: Vec<(u8, u8)> = pairs.into_iter().filter_map(|(x, y)| x.zip(y)).collect();
+    !both.is_empty() && both.iter().all(|&(x, y)| x.abs_diff(y) <= 10)
 }
 
 /// Starts watching; `on_ad` runs on a thread-pool thread for every AirPods
@@ -110,7 +217,10 @@ fn decode(args: &BluetoothLEAdvertisementReceivedEventArgs) -> Option<PodsAdvert
             return Some(PodsAdvertisement {
                 model,
                 battery,
+                status: bytes[5],
+                wear: wear(bytes[5]),
                 rssi: args.RawSignalStrengthInDBm().unwrap_or(i16::MIN),
+                address: args.BluetoothAddress().unwrap_or(0),
                 seen: Instant::now(),
             });
         }
@@ -144,8 +254,59 @@ mod tests {
     }
 
     #[test]
+    fn wear_follows_the_sender_side() {
+        // 0x2B: sender is left (0x20), sender in ear (0x02), other in ear (0x08).
+        assert_eq!(wear(0x2B), Wear { left: true, right: true });
+        // 0x22: sender (left) in ear, other out.
+        assert_eq!(wear(0x22), Wear { left: true, right: false });
+        // 0x02: sender is right and in ear, other (left) out.
+        assert_eq!(wear(0x02), Wear { left: false, right: true });
+        assert_eq!(wear(0x21).count(), 0);
+    }
+
+    #[test]
     fn rejects_other_messages() {
         assert!(parse(&[0x10, 0x05, 0x01]).is_none());
         assert!(parse(&[0x07, 0x19]).is_none());
+    }
+
+    fn ad(address: u64, rssi: i16, ms: u64, levels: (u8, u8), start: Instant) -> PodsAdvertisement {
+        PodsAdvertisement {
+            model: 0x2027,
+            battery: Battery { left: Some(levels.0), right: Some(levels.1), case: None, ..Battery::default() },
+            status: 0x0B,
+            wear: Wear::default(),
+            rssi,
+            address,
+            seen: start + Duration::from_millis(ms),
+        }
+    }
+
+    #[test]
+    fn senders_keep_to_our_pair() {
+        let mut senders = Senders::default();
+        let t = Instant::now();
+        // Our buds report 60/60; another pair nearby 20/20 and is a bit weaker.
+        assert!(senders.accept(&ad(1, -60, 0, (60, 60), t)));
+        assert!(!senders.accept(&ad(9, -74, 300, (20, 20), t)));
+        // Our other bud, from a new address and weaker for now: same battery.
+        assert!(senders.accept(&ad(2, -76, 600, (60, 60), t)));
+        // The other pair is not let in when ours fade for a moment.
+        assert!(senders.accept(&ad(1, -79, 900, (60, 60), t)));
+        assert!(!senders.accept(&ad(9, -70, 1200, (20, 20), t)));
+        assert!(!senders.accept(&ad(9, -70, 1500, (20, 20), t)));
+    }
+
+    #[test]
+    fn senders_strongest_starts_and_can_take_over() {
+        let mut senders = Senders::default();
+        let t = Instant::now();
+        // Only another pair around: it is followed.
+        assert!(senders.accept(&ad(9, -74, 0, (20, 20), t)));
+        // Our case opened at the desk, much stronger: ours from now on.
+        assert!(senders.accept(&ad(1, -48, 500, (60, 60), t)));
+        assert!(!senders.accept(&ad(9, -74, 900, (20, 20), t)));
+        // After everything has been quiet, the strongest is trusted again.
+        assert!(senders.accept(&ad(3, -70, 60_000, (60, 60), t)));
     }
 }

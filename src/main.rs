@@ -2,9 +2,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio;
+mod autopause;
 mod ble;
 mod log;
+mod media;
+mod popup;
 mod settings;
+mod settings_window;
 mod tray;
 
 use std::time::{Duration, Instant};
@@ -33,7 +37,8 @@ fn main() -> windows::core::Result<()> {
 }
 
 /// Command-line diagnostics, for bug reports and testing without the tray:
-///   quickpods --diag              headsets, their state and AirPods BLE broadcasts
+///   quickpods --diag [seconds]    headsets, their state and AirPods BLE broadcasts
+///                                 (10 s unless given)
 ///   quickpods --connect [name]    connect and print how long audio took
 ///   quickpods --disconnect [name]
 fn cli(command: &str, target: Option<&str>) -> windows::core::Result<()> {
@@ -75,17 +80,20 @@ fn cli(command: &str, target: Option<&str>) -> windows::core::Result<()> {
                     println!("  {:?} filter ({} endpoints): {}", f.kind, f.endpoints.len(), f.id);
                 }
             }
-            println!("\nListening for AirPods BLE broadcasts for 10 s...");
-            let _watcher = ble::start(|ad| {
+            let listen = target.and_then(|s| s.parse().ok()).unwrap_or(10);
+            println!("\nListening for AirPods BLE broadcasts for {listen} s...");
+            let start = Instant::now();
+            let _watcher = ble::start(move |ad| {
                 println!(
-                    "  model {:04X}  rssi {:>4}  left {:?}  right {:?}  case {:?}",
-                    ad.model, ad.rssi, ad.battery.left, ad.battery.right, ad.battery.case
+                    "  {:>7.2} s  model {:04X}  rssi {:>4}  left {:?}  right {:?}  case {:?}  status {:02X} (in ear L {} R {})",
+                    ad.seen.duration_since(start).as_secs_f32(),
+                    ad.model, ad.rssi, ad.battery.left, ad.battery.right, ad.battery.case, ad.status, ad.wear.left, ad.wear.right
                 );
             });
             if let Err(e) = &_watcher {
                 println!("  BLE watcher failed: {}", e.message());
             }
-            std::thread::sleep(Duration::from_secs(10));
+            std::thread::sleep(Duration::from_secs(listen));
         }
         "--connect" | "--disconnect" => {
             let Some(h) = pick() else {
@@ -105,7 +113,7 @@ fn cli(command: &str, target: Option<&str>) -> windows::core::Result<()> {
                 }
             }
         }
-        _ => println!("usage: quickpods [--diag | --connect [name] | --disconnect [name]]"),
+        _ => println!("usage: quickpods [--diag [seconds] | --connect [name] | --disconnect [name]]"),
     }
     Ok(())
 }

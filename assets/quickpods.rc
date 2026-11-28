@@ -3,3 +3,6 @@
 // tools\make-icons.ps1.
 1 ICON "quickpods.ico"
 2 ICON "quickpods-off.ico"
+
+// Application manifest (RT_MANIFEST = 24): DPI awareness and Common Controls 6.
+1 24 "quickpods.manifest"
