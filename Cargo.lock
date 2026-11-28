@@ -87,6 +87,7 @@ version = "0.3.0"
 dependencies = [
  "embed-resource",
  "windows",
+ "windows-core",
  "windows-future",
  "windows-numerics",
 ]

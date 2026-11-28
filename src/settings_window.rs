@@ -1,21 +1,26 @@
 //! The settings window, opened from the tray menu. Plain Win32 controls keep
 //! it small. Every change applies at once (there is no OK / Cancel): the
 //! window posts it to the tray window, which owns the settings and saves them.
+//! It follows Windows' app light / dark mode, also while open.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicIsize, Ordering};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    COLOR_GRAYTEXT, COLOR_WINDOW, CreateFontIndirectW, DT_CALCRECT, DT_NOPREFIX, DT_WORDBREAK, DeleteObject, DrawTextW,
-    GetDC, GetMonitorInfoW, GetSysColor, GetSysColorBrush, HDC, HFONT, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromPoint, ReleaseDC, SelectObject, SetBkColor, SetTextColor,
+    COLOR_GRAYTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, CreateFontIndirectW, CreateSolidBrush, DSTINVERT, DT_CALCRECT,
+    DT_NOPREFIX, DT_WORDBREAK, DeleteObject, DrawTextW, FillRect, GetDC, GetMonitorInfoW, GetSysColor, GetSysColorBrush,
+    HBRUSH, HDC, HFONT, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, PatBlt, RDW_ALLCHILDREN,
+    RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, ROP_CODE, RedrawWindow, ReleaseDC, SelectObject, SetBkColor, SetTextColor,
 };
 use windows::Win32::Foundation::COLORREF;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{ICC_HOTKEY_CLASS, INITCOMMONCONTROLSEX, InitCommonControlsEx};
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+use windows::Win32::UI::Controls::{ICC_HOTKEY_CLASS, INITCOMMONCONTROLSEX, InitCommonControlsEx, SetWindowTheme};
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, SystemParametersInfoForDpi};
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -32,6 +37,8 @@ pub const SET_LOW_BATTERY: usize = 103;
 pub const SET_AUTOSTART: usize = 104;
 pub const SET_LANGUAGE: usize = 105;
 const ID_LOG_FOLDER: usize = 106;
+/// The grey notes' control id, so painting can tell them apart without WINDOW.
+const ID_NOTE: usize = 200;
 pub const SET_HOTKEY: usize = 107;
 pub const SET_SYSTEM_NOTIFY: usize = 108;
 
@@ -110,6 +117,66 @@ static HWND_SETTINGS: AtomicIsize = AtomicIsize::new(0);
 
 thread_local! {
     static WINDOW: RefCell<Option<Window>> = const { RefCell::new(None) };
+    /// Outside WINDOW, so painting messages that arrive while it is borrowed
+    /// (e.g. during apply_theme) still get the right colors.
+    static PALETTE: Cell<Palette> = const { Cell::new(Palette::LIGHT_PLACEHOLDER) };
+}
+
+/// Window colors for the current light / dark mode.
+#[derive(Clone, Copy)]
+struct Palette {
+    dark: bool,
+    background: COLORREF,
+    text: COLORREF,
+    note: COLORREF,
+    /// Background brush, owned by the window (deleted when replaced).
+    brush: HBRUSH,
+}
+
+impl Palette {
+    /// Before the window has set up its colors; system colors are read then.
+    const LIGHT_PLACEHOLDER: Palette =
+        Palette { dark: false, background: COLORREF(0xFFFFFF), text: COLORREF(0), note: COLORREF(0x6D6D6D), brush: HBRUSH(std::ptr::null_mut()) };
+
+    fn current() -> Palette {
+        unsafe {
+            let (dark, background, text, note) = if apps_use_dark_mode() {
+                // Windows 11's dark window background and text.
+                (true, COLORREF(0x202020), COLORREF(0xFFFFFF), COLORREF(0xA0A0A0))
+            } else {
+                (false, COLORREF(GetSysColor(COLOR_WINDOW)), COLORREF(GetSysColor(COLOR_WINDOWTEXT)), COLORREF(GetSysColor(COLOR_GRAYTEXT)))
+            };
+            Palette { dark, background, text, note, brush: CreateSolidBrush(background) }
+        }
+    }
+}
+
+/// Windows' "app mode" is dark. Not under high contrast, whose system colors
+/// the light palette already uses.
+fn apps_use_dark_mode() -> bool {
+    unsafe {
+        let mut contrast = HIGHCONTRASTW { cbSize: size_of::<HIGHCONTRASTW>() as u32, ..Default::default() };
+        let read = SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            contrast.cbSize,
+            Some(&mut contrast as *mut _ as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+        if read.is_ok() && contrast.dwFlags.contains(HCF_HIGHCONTRASTON) {
+            return false;
+        }
+        let (mut value, mut size) = (1u32, 4u32);
+        let found = RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut value as *mut u32 as *mut _),
+            Some(&mut size),
+        );
+        found.is_ok() && value == 0
+    }
 }
 
 struct Window {
@@ -186,7 +253,8 @@ pub fn open(tray: HWND, values: Values) {
         let mut controls = Vec::new();
         for &item in ITEMS {
             let (first, second) = match item {
-                Item::Header(..) | Item::Note(..) => (child(w!("STATIC"), SS_NOPREFIX, 0), None),
+                Item::Header(..) => (child(w!("STATIC"), SS_NOPREFIX, 0), None),
+                Item::Note(..) => (child(w!("STATIC"), SS_NOPREFIX, ID_NOTE), None),
                 Item::Check(id, ..) => (child(w!("BUTTON"), BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0, id), None),
                 Item::Language => (
                     child(w!("STATIC"), SS_NOPREFIX, 0),
@@ -212,6 +280,7 @@ pub fn open(tray: HWND, values: Values) {
                 SendMessageW(first, BM_SETCHECK, Some(WPARAM(on as usize)), None);
             }
             if let (Item::Hotkey, Some(control)) = (item, second) {
+                let _ = SetWindowSubclass(control, Some(hotkey_proc), 1, 0);
                 SendMessageW(control, HKM_SETRULES, Some(WPARAM(HKCOMB_NONE | HKCOMB_S)), Some(LPARAM(HOTKEYF_CONTROL_ALT)));
                 let word = values.hotkey.map(Hotkey::to_control).unwrap_or(0);
                 SendMessageW(control, HKM_SETHOTKEY, Some(WPARAM(word as usize)), None);
@@ -229,6 +298,7 @@ pub fn open(tray: HWND, values: Values) {
             bold: HFONT::default(),
             controls,
         };
+        window.apply_theme();
         window.apply_texts();
         window.layout(None);
         window.center();
@@ -276,6 +346,36 @@ impl Window {
                     _ => {}
                 }
             }
+        }
+    }
+
+    /// Colors, title bar and control themes for the current light / dark mode.
+    fn apply_theme(&self) {
+        let palette = Palette::current();
+        let old = PALETTE.replace(palette);
+        unsafe {
+            if !old.brush.is_invalid() {
+                let _ = DeleteObject(old.brush.into());
+            }
+            let dark = windows::core::BOOL::from(palette.dark);
+            let _ = DwmSetWindowAttribute(self.hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const _, 4);
+            // Windows' own dark variants of the controls; null goes back to the default theme.
+            let (button, combo) = if palette.dark { (w!("DarkMode_Explorer"), w!("DarkMode_CFD")) } else { (PCWSTR::null(), PCWSTR::null()) };
+            for &(item, first, second) in &self.controls {
+                match (item, second) {
+                    (Item::Check(..), _) => {
+                        let _ = SetWindowTheme(first, button, PCWSTR::null());
+                    }
+                    (Item::Footer, Some(push)) => {
+                        let _ = SetWindowTheme(push, button, PCWSTR::null());
+                    }
+                    (Item::Language, Some(list)) => {
+                        let _ = SetWindowTheme(list, combo, PCWSTR::null());
+                    }
+                    _ => {}
+                }
+            }
+            let _ = RedrawWindow(Some(self.hwnd), None, None, RDW_ERASE | RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
         }
     }
 
@@ -457,9 +557,37 @@ impl Window {
             }
         }
     }
+}
 
-    fn is_note(&self, hwnd: HWND) -> bool {
-        self.controls.iter().any(|&(item, first, _)| matches!(item, Item::Note(..)) && first == hwnd)
+/// The hotkey control paints white with black text whatever WM_CTLCOLOR*
+/// returns, only through its own BeginPaint (not into a DC it is given), and
+/// over its whole client area even when only part of it was invalid
+/// (measured). In dark mode every paint is therefore made a whole-box one:
+/// light background, the control's own paint, then the box turned into the
+/// dark palette in place: inverted (black background, white text), then the
+/// black lifted to the window background. Each pixel is inverted exactly once.
+unsafe extern "system" fn hotkey_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _: usize, _: usize) -> LRESULT {
+    unsafe {
+        let palette = PALETTE.get();
+        if msg != WM_PAINT || !palette.dark || palette.brush.is_invalid() {
+            return DefSubclassProc(hwnd, msg, wparam, lparam);
+        }
+        let mut rect = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rect);
+        let _ = InvalidateRect(Some(hwnd), None, false);
+        // The caret is drawn over the window; keep it off while the pixels change.
+        let _ = HideCaret(Some(hwnd));
+        let dc = GetDC(Some(hwnd));
+        FillRect(dc, &rect, GetSysColorBrush(COLOR_WINDOW));
+        let result = DefSubclassProc(hwnd, msg, wparam, lparam);
+        let old_brush = SelectObject(dc, palette.brush.into());
+        let _ = PatBlt(dc, 0, 0, rect.right, rect.bottom, DSTINVERT);
+        const DEST_OR_PATTERN: ROP_CODE = ROP_CODE(0x00FA0089);
+        let _ = PatBlt(dc, 0, 0, rect.right, rect.bottom, DEST_OR_PATTERN);
+        SelectObject(dc, old_brush);
+        ReleaseDC(Some(hwnd), dc);
+        let _ = ShowCaret(Some(hwnd));
+        result
     }
 }
 
@@ -480,14 +608,35 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 }
                 return LRESULT(0);
             }
-            WM_CTLCOLORSTATIC => {
+            // Labels, checkboxes, the hotkey box and the language list.
+            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
                 let dc = HDC(wparam.0 as *mut _);
                 let control = HWND(lparam.0 as *mut _);
-                if with_window(|w| w.is_note(control)).unwrap_or(false) {
-                    SetTextColor(dc, COLORREF(GetSysColor(COLOR_GRAYTEXT)));
+                let palette = PALETTE.get();
+                let note = msg == WM_CTLCOLORSTATIC && GetDlgCtrlID(control) == ID_NOTE as i32;
+                SetTextColor(dc, if note { palette.note } else { palette.text });
+                SetBkColor(dc, palette.background);
+                let brush = if palette.brush.is_invalid() { GetSysColorBrush(COLOR_WINDOW) } else { palette.brush };
+                return LRESULT(brush.0 as isize);
+            }
+            WM_ERASEBKGND => {
+                let palette = PALETTE.get();
+                if !palette.brush.is_invalid() {
+                    let mut rect = RECT::default();
+                    let _ = GetClientRect(hwnd, &mut rect);
+                    FillRect(HDC(wparam.0 as *mut _), &rect, palette.brush);
+                    return LRESULT(1);
                 }
-                SetBkColor(dc, COLORREF(GetSysColor(COLOR_WINDOW)));
-                return LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize);
+            }
+            // The light / dark switch in Windows' settings (a string in LPARAM, WPARAM 0).
+            WM_SETTINGCHANGE
+                if wparam.0 == 0 && lparam.0 != 0 && PCWSTR(lparam.0 as *const u16).to_string().is_ok_and(|s| s == "ImmersiveColorSet") =>
+            {
+                with_window(|w| w.apply_theme());
+            }
+            // High contrast on / off, and other system color changes.
+            WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
+                with_window(|w| w.apply_theme());
             }
             WM_DPICHANGED => {
                 let suggested = *(lparam.0 as *const RECT);
@@ -500,6 +649,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     for font in [window.font, window.bold] {
                         let _ = DeleteObject(font.into());
                     }
+                }
+                let palette = PALETTE.replace(Palette::LIGHT_PLACEHOLDER);
+                if !palette.brush.is_invalid() {
+                    let _ = DeleteObject(palette.brush.into());
                 }
                 return LRESULT(0);
             }

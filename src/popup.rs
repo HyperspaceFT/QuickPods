@@ -4,7 +4,7 @@
 //! (Windows.UI.Composition), so the process does no per-frame work; the cost
 //! shows up briefly in dwm.exe instead.
 //!
-//! Uses nothing but the windows crate, so that examples/popup_preview.rs can
+//! Uses nothing but the windows crates, so that examples/popup_preview.rs can
 //! include this file to render stills.
 
 use std::cell::RefCell;
@@ -34,17 +34,29 @@ use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::UI::Accessibility::{
+    IRawElementProviderSimple, IRawElementProviderSimple_Impl, NotificationKind_Other, NotificationProcessing_ImportantMostRecent,
+    ProviderOptions, ProviderOptions_ServerSideProvider, ProviderOptions_UseComThreading, UIA_NamePropertyId, UIA_PATTERN_ID,
+    UIA_PROPERTY_ID, UiaClientsAreListening, UiaDisconnectProvider, UiaHostProviderFromHwnd, UiaRaiseNotificationEvent,
+    UiaReturnRawElementProvider, UiaRootObjectId,
+};
 use windows::Win32::System::WinRT::Composition::{ICompositionDrawingSurfaceInterop, ICompositorDesktopInterop, ICompositorInterop};
 use windows::Win32::System::WinRT::{CreateDispatcherQueueController, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT, DispatcherQueueOptions};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::{NOTIFYICONIDENTIFIER, QUNS_ACCEPTS_NOTIFICATIONS, SHQueryUserNotificationState, Shell_NotifyIconGetRect};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{Error, GUID, HSTRING, Interface, PCWSTR, Result, w};
+use windows::core::{BSTR, Error, GUID, HSTRING, IUnknown, Interface, PCWSTR, Result, implement, w};
 use windows_numerics::{Matrix3x2, Vector2, Vector3};
 
 const CLASS_NAME: PCWSTR = w!("QuickPodsPopup");
 const TIMER_HIDE: usize = 1;
 const TIMER_DONE: usize = 2;
+const TIMER_SPEAK: usize = 3;
+/// A notification raised as the window first appears is dropped (measured
+/// with a UI Automation listener: raised at once it never arrived, 50 ms later
+/// it did), so the card is read out a moment after it shows.
+const SPEAK_DELAY_MS: u32 = 200;
 /// How long the card stays up, and how long it takes to shrink away.
 const HOLD_MS: u32 = 2600;
 const OUT_MS: f32 = 240.0;
@@ -88,6 +100,10 @@ pub struct Content {
 
 thread_local! {
     static POPUP: RefCell<Option<Popup>> = const { RefCell::new(None) };
+    /// The window's UI Automation element while a card is up (see Speaker).
+    /// Outside POPUP, so a WM_GETOBJECT that arrives while POPUP is borrowed
+    /// (during show, say) still gets it.
+    static SPEAKER: RefCell<Option<IRawElementProviderSimple>> = const { RefCell::new(None) };
 }
 
 /// Whether a card should be shown now. Not while the user is in Focus, a
@@ -97,18 +113,18 @@ pub fn can_show() -> bool {
     unsafe { SHQueryUserNotificationState() }.is_ok_and(|state| state == QUNS_ACCEPTS_NOTIFICATIONS)
 }
 
-/// Shows `content` from the tray icon (`tray`, id 1). The window and the
-/// composition objects are made for each card and released once it has gone
-/// (popup_proc), so an idle tray app holds none of them. Call on the tray's
-/// UI thread, which must run a message loop.
-pub fn show(tray: HWND, content: &Content) -> Result<()> {
+/// Shows `content` from the tray icon (`tray`, id 1), and has screen readers
+/// say `spoken`. The window and the composition objects are made for each
+/// card and released once it has gone (popup_proc), so an idle tray app holds
+/// none of them. Call on the tray's UI thread, which must run a message loop.
+pub fn show(tray: HWND, content: &Content, spoken: &str) -> Result<()> {
     POPUP.with(|cell| {
         let mut slot = cell.try_borrow_mut().map_err(|_| Error::from_hresult(E_UNEXPECTED))?;
         if slot.is_none() {
             *slot = Some(Popup::new()?);
         }
         let shown = match slot.as_mut() {
-            Some(popup) => popup.show(tray, content),
+            Some(popup) => popup.show(tray, content).map(|()| popup.announce(spoken)),
             None => Ok(()),
         };
         // Start over next time (e.g. the GPU device was lost), which also takes
@@ -434,7 +450,8 @@ fn boxed(v: f32) -> Result<IReference<f32>> {
     PropertyValue::CreateSingle(v)?.cast()
 }
 
-// Drop releases the card and the window target, then destroys the window;
+// Drop releases the card, the window target and the UI Automation element,
+// then destroys the window;
 // the remaining fields then drop in order, the dispatcher queue they need last.
 struct Popup {
     hwnd: HWND,
@@ -448,6 +465,8 @@ struct Popup {
     _d2d: ID2D1Device,
     painter: Painter,
     _dispatcher: DispatcherQueueController,
+    /// What the card is yet to say to screen readers (TIMER_SPEAK).
+    unspoken: Option<String>,
 }
 
 impl Popup {
@@ -512,6 +531,7 @@ impl Popup {
                     card: None,
                     from: Vector2::default(),
                     size: Vector2::default(),
+                    unspoken: None,
                 })
             })();
             if created.is_err() {
@@ -612,6 +632,38 @@ impl Popup {
         Ok(())
     }
 
+    /// Names the window after the card and, when a screen reader is running,
+    /// has it read `text` out shortly. Best effort: the card shows either way.
+    fn announce(&mut self, text: &str) {
+        let speaker: IRawElementProviderSimple = Speaker { hwnd: self.hwnd, name: text.to_string() }.into();
+        if let Some(old) = SPEAKER.with(|cell| cell.replace(Some(speaker))) {
+            unsafe {
+                let _ = UiaDisconnectProvider(&old);
+            }
+        }
+        self.unspoken = Some(text.to_string());
+        unsafe {
+            SetTimer(Some(self.hwnd), TIMER_SPEAK, SPEAK_DELAY_MS, None);
+        }
+    }
+
+    fn speak(&mut self) {
+        let speaker = SPEAKER.with(|cell| cell.borrow().clone());
+        let (Some(speaker), Some(text)) = (speaker, self.unspoken.take()) else { return };
+        unsafe {
+            if UiaClientsAreListening().as_bool() {
+                let _ = UiaRaiseNotificationEvent(
+                    &speaker,
+                    NotificationKind_Other,
+                    // Read even while something else is being said; a newer card replaces an older one.
+                    NotificationProcessing_ImportantMostRecent,
+                    &BSTR::from(text.as_str()),
+                    &BSTR::from("QuickPods.card"),
+                );
+            }
+        }
+    }
+
     /// Shrinks the card back into the icon; the window hides once that is done.
     fn hide(&self) -> Result<()> {
         let Some(card) = &self.card else { return Ok(()) };
@@ -639,6 +691,10 @@ impl Popup {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), id);
         }
+        if id == TIMER_SPEAK {
+            self.speak();
+            return false;
+        }
         if id == TIMER_HIDE && animations_enabled() && self.hide().is_ok() {
             unsafe {
                 SetTimer(Some(self.hwnd), TIMER_DONE, OUT_MS as u32 + 40, None);
@@ -655,14 +711,55 @@ impl Drop for Popup {
         self.card = None;
         self.target = None;
         unsafe {
+            if let Some(speaker) = SPEAKER.with(|cell| cell.take()) {
+                let _ = UiaDisconnectProvider(&speaker);
+                // Tells UI Automation the window's element is going away.
+                UiaReturnRawElementProvider(self.hwnd, WPARAM(0), LPARAM(0), None);
+            }
             let _ = DestroyWindow(self.hwnd);
         }
+    }
+}
+
+/// The card's window as UI Automation sees it. The card is drawn by the
+/// compositor and has no text of its own, so without this a screen reader
+/// has nothing to read: the element carries the card's words as its name and
+/// raises a notification with them when the card appears.
+#[implement(IRawElementProviderSimple)]
+struct Speaker {
+    hwnd: HWND,
+    name: String,
+}
+
+impl IRawElementProviderSimple_Impl for Speaker_Impl {
+    fn ProviderOptions(&self) -> Result<ProviderOptions> {
+        Ok(ProviderOptions_ServerSideProvider | ProviderOptions_UseComThreading)
+    }
+
+    fn GetPatternProvider(&self, _: UIA_PATTERN_ID) -> Result<IUnknown> {
+        // S_OK and no object: the card supports no control patterns.
+        Err(Error::empty())
+    }
+
+    fn GetPropertyValue(&self, id: UIA_PROPERTY_ID) -> Result<VARIANT> {
+        // Empty for everything else, which the window's own element supplies.
+        Ok(if id == UIA_NamePropertyId { VARIANT::from(self.name.as_str()) } else { VARIANT::default() })
+    }
+
+    fn HostRawElementProvider(&self) -> Result<IRawElementProviderSimple> {
+        unsafe { UiaHostProviderFromHwnd(self.hwnd) }
     }
 }
 
 extern "system" fn popup_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_NCHITTEST => return LRESULT(HTTRANSPARENT as isize),
+        WM_GETOBJECT if lparam.0 as i32 == UiaRootObjectId => {
+            let speaker = SPEAKER.with(|cell| cell.try_borrow().ok().and_then(|s| s.clone()));
+            if let Some(speaker) = speaker {
+                return unsafe { UiaReturnRawElementProvider(hwnd, wparam, lparam, &speaker) };
+            }
+        }
         WM_TIMER => {
             let handled = POPUP.with(|cell| {
                 let Ok(mut slot) = cell.try_borrow_mut() else { return false };

@@ -22,6 +22,7 @@ use windows::core::{HSTRING, PCWSTR, w};
 use crate::audio::{AudioStack, ConnectError, Headset, Status};
 use crate::autopause::AutoPause;
 use crate::ble::{self, Battery, PodsAdvertisement, Senders, Wear};
+use crate::darkmenu;
 use crate::hotkey::{self, Hotkey};
 use crate::log::log;
 use crate::media;
@@ -214,6 +215,7 @@ pub fn run() -> windows::core::Result<()> {
         // Lets a second copy reach this one even when only one of them runs
         // elevated (UIPI drops posted messages from lower integrity otherwise).
         let _ = ChangeWindowMessageFilterEx(hwnd, WM_SECOND_INSTANCE, MSGFLT_ALLOW, None);
+        darkmenu::allow();
 
         let mut app = App {
             hwnd,
@@ -338,6 +340,7 @@ fn track_menu(hwnd: HWND, menu: HMENU) -> usize {
         let _ = GetCursorPos(&mut pt);
         // Required so the menu closes when the user clicks elsewhere.
         let _ = SetForegroundWindow(hwnd);
+        darkmenu::refresh();
         let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, pt.x, pt.y, None, hwnd, None).0 as usize;
         let _ = DestroyMenu(menu);
         cmd
@@ -620,12 +623,32 @@ impl App {
     /// screen, no compositor).
     fn notify(&self, card: &Content, title: &str, text: &str) {
         if !self.settings.system_notify && popup::can_show() {
-            match popup::show(self.hwnd, card) {
+            match popup::show(self.hwnd, card, &self.spoken(card)) {
                 Ok(()) => return,
                 Err(e) => log(format!("card failed: {}", e.message())),
             }
         }
         self.balloon(title, text);
+    }
+
+    /// The card in words, for screen readers: "AirPods Pro, Connected, 3.2 s,
+    /// case 54%, AirPods 76%, charging".
+    fn spoken(&self, card: &Content) -> String {
+        let comma = self.t("，", ", ");
+        let mut parts = vec![card.title.clone(), card.subtitle.replace(" · ", comma)];
+        for ring in &card.rings {
+            let what = match ring.glyph {
+                Glyph::Pair => self.t("耳机", "AirPods"),
+                Glyph::Case => self.t("充电盒", "case"),
+                Glyph::Left => self.t("左耳", "left"),
+                Glyph::Right => self.t("右耳", "right"),
+            };
+            parts.push(format!("{what} {}%", ring.level));
+            if ring.charging {
+                parts.push(self.t("正在充电", "charging").to_string());
+            }
+        }
+        parts.join(comma)
     }
 
     fn build_menu(&mut self) -> Option<Menu> {

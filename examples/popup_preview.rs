@@ -60,7 +60,7 @@ fn main() -> Result<()> {
 fn live(zh: bool) -> Result<()> {
     for content in samples(zh) {
         println!("showing: {}", content.subtitle);
-        popup::show(HWND::default(), &content)?;
+        popup::show(HWND::default(), &content, &format!("{}, {}", content.title, content.subtitle))?;
         let until = Instant::now() + Duration::from_millis(3300);
         while Instant::now() < until {
             let mut msg = MSG::default();
