@@ -34,6 +34,12 @@ Windows 的耳机音频往往由好几条驱动路径组成：标准蓝牙驱动
 
 程序没有代码签名，第一次运行时 Windows SmartScreen 可能会拦一下，点"更多信息 → 仍要运行"即可。介意的话可以按下面的方法自己编译。
 
+从 v0.3.2 起，`quickpods.exe` 由 GitHub Actions 从对应版本的源代码编译并发布（见 [.github/workflows/release.yml](.github/workflows/release.yml)），并附带 GitHub 签名的构建来源证明。可以用 [GitHub CLI](https://cli.github.com/) 验证下载的文件确实出自本仓库的这个流程：
+
+```powershell
+gh attestation verify quickpods.exe --repo HyperspaceFT/QuickPods
+```
+
 ## 构建
 
 需要 Rust（MSVC 工具链）和 Windows 11 SDK。

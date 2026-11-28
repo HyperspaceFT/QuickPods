@@ -1,0 +1,79 @@
+# Builds quickpods.exe from a version tag on GitHub's own runner, signs a
+# build provenance attestation for it, and publishes the pre-release.
+#
+# To release: bump the version in Cargo.toml and assets/quickpods.manifest,
+# commit and push, then push an annotated tag whose message is the release
+# notes (verbatim keeps "###" headings, which git would strip as comments):
+#   git tag -a v0.3.2 --cleanup=verbatim -F notes.md
+#   git push origin v0.3.2
+# Anyone can then check a download with:
+#   gh attestation verify quickpods.exe --repo HyperspaceFT/QuickPods
+#
+# Run by hand (workflow_dispatch), it is a dry run: it builds and keeps the
+# exe as a workflow artifact, and publishes nothing.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: windows-latest
+    permissions:
+      contents: write # create the release
+      id-token: write # sign the attestation
+      attestations: write # store it
+    env:
+      PUBLISH: ${{ startsWith(github.ref, 'refs/tags/') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Tag matches the version in Cargo.toml
+        if: env.PUBLISH == 'true'
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json).packages[0].version
+          if ("v$version" -ne $env:GITHUB_REF_NAME) { throw "tag $env:GITHUB_REF_NAME does not match Cargo.toml version $version" }
+      - name: Test
+        run: cargo test --release --locked
+      - name: Build
+        run: cargo build --release --locked
+      - name: Hash
+        id: hash
+        run: |
+          $hash = (Get-FileHash target\release\quickpods.exe -Algorithm SHA256).Hash
+          "sha256=$hash" >> $env:GITHUB_OUTPUT
+          "quickpods.exe SHA-256: ``$hash``" >> $env:GITHUB_STEP_SUMMARY
+      - name: Keep the exe (dry run)
+        if: env.PUBLISH != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: quickpods
+          path: target/release/quickpods.exe
+      - name: Attest build provenance
+        if: env.PUBLISH == 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: target/release/quickpods.exe
+      - name: Publish the release
+        if: env.PUBLISH == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HASH: ${{ steps.hash.outputs.sha256 }}
+        run: |
+          # The notes are the annotated tag's message, plus the hash.
+          $ref = gh api "repos/$env:GITHUB_REPOSITORY/git/ref/tags/$env:GITHUB_REF_NAME" | ConvertFrom-Json
+          if ($ref.object.type -ne 'tag') { throw "$env:GITHUB_REF_NAME is not an annotated tag; its message is the release notes" }
+          $tag = gh api "repos/$env:GITHUB_REPOSITORY/git/tags/$($ref.object.sha)" | ConvertFrom-Json
+          $notes = $tag.message.TrimEnd() + "`n`nSHA-256 (``quickpods.exe``): ``$env:HASH``"
+          Set-Content -Path "$env:RUNNER_TEMP\notes.md" -Value $notes -Encoding utf8NoBOM
+          gh release create $env:GITHUB_REF_NAME target\release\quickpods.exe --repo $env:GITHUB_REPOSITORY --prerelease --title $env:GITHUB_REF_NAME --notes-file "$env:RUNNER_TEMP\notes.md" --verify-tag
