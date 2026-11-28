@@ -22,12 +22,14 @@ use windows::core::{HSTRING, PCWSTR, w};
 use crate::audio::{AudioStack, ConnectError, Headset, Status};
 use crate::autopause::AutoPause;
 use crate::ble::{self, Battery, PodsAdvertisement, Senders, Wear};
+use crate::hotkey::{self, Hotkey};
 use crate::log::log;
 use crate::media;
 use crate::popup::{self, Content, Glyph, Ring};
 use crate::settings::{self, Language, Settings};
 use crate::settings_window::{
-    self, SET_AUTO_CONNECT, SET_AUTO_PAUSE, SET_AUTOSTART, SET_LANGUAGE, SET_LOW_BATTERY, WM_SETTING,
+    self, SET_AUTO_CONNECT, SET_AUTO_PAUSE, SET_AUTOSTART, SET_HOTKEY, SET_LANGUAGE, SET_LOW_BATTERY, SET_SYSTEM_NOTIFY,
+    WM_SETTING,
 };
 
 const WM_TRAY: u32 = WM_APP + 1;
@@ -37,6 +39,8 @@ const WM_OP_DONE: u32 = WM_APP + 3;
 const WM_SECOND_INSTANCE: u32 = WM_APP + 4;
 const CLASS_NAME: PCWSTR = w!("QuickPodsTray");
 const TIMER_STATUS: usize = 1;
+/// RegisterHotKey id of the connect / disconnect shortcut.
+const HOTKEY_ID: i32 = 1;
 const STATUS_INTERVAL_MS: u32 = 3000;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(40);
 /// AirPods count as newly taken out / case opened after this long unseen.
@@ -156,6 +160,8 @@ struct App {
     /// Which buds report charging (in the case), and since when.
     charging_since: Option<((bool, bool), Instant)>,
     busy: bool,
+    /// The shortcut is registered (it can be off, or taken by another program).
+    hotkey_ok: bool,
     icon_on: HICON,
     icon_off: HICON,
     _watcher: Option<ble::Watcher>,
@@ -229,6 +235,7 @@ pub fn run() -> windows::core::Result<()> {
             senders: Senders::default(),
             charging_since: None,
             busy: false,
+            hotkey_ok: false,
             icon_on: load_icon(instance.into(), 1),
             icon_off: load_icon(instance.into(), 2),
             _watcher: None,
@@ -244,6 +251,7 @@ pub fn run() -> windows::core::Result<()> {
         })
         .ok();
         app.add_icon();
+        app.apply_hotkey();
         app.refresh_status();
         let _ = worker().send(Job::Warm);
         APP.with(|a| *a.borrow_mut() = Some(app));
@@ -350,6 +358,7 @@ impl App {
                 _ => {}
             },
             WM_TIMER => self.refresh_status(),
+            WM_HOTKEY if wparam.0 == HOTKEY_ID as usize => self.toggle(),
             WM_BLE => self.on_advertisements(),
             WM_OP_DONE => self.on_op_done(),
             WM_SECOND_INSTANCE => self.on_second_instance(),
@@ -607,9 +616,10 @@ impl App {
     }
 
     /// The animated card from the tray icon; Windows' own notification when the
-    /// card should not or cannot be shown (Focus, full screen, no compositor).
+    /// user chose it or the card should not or cannot be shown (Focus, full
+    /// screen, no compositor).
     fn notify(&self, card: &Content, title: &str, text: &str) {
-        if popup::can_show() {
+        if !self.settings.system_notify && popup::can_show() {
             match popup::show(self.hwnd, card) {
                 Ok(()) => return,
                 Err(e) => log(format!("card failed: {}", e.message())),
@@ -641,12 +651,34 @@ impl App {
                 self.t("连接", "Connect")
             };
             let grayed = if self.busy || self.headsets.is_empty() { MF_GRAYED } else { MF_ENABLED };
+            // The shortcut, right-aligned after a tab.
+            let toggle = match self.settings.hotkey.filter(|_| self.hotkey_ok) {
+                Some(key) => format!("{toggle}\t{key}"),
+                None => toggle.to_string(),
+            };
             let _ = AppendMenuW(menu, MF_STRING | grayed, ID_TOGGLE, &HSTRING::from(toggle));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, &HSTRING::from(self.t("设置…", "Settings…")));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, ID_EXIT, &HSTRING::from(self.t("退出", "Exit")));
             Some(Menu { handle: menu, devices: self.headsets.iter().map(|h| h.address).collect() })
+        }
+    }
+
+    /// Registers the connect / disconnect shortcut, or removes it when off.
+    fn apply_hotkey(&mut self) {
+        hotkey::unregister(self.hwnd, HOTKEY_ID);
+        self.hotkey_ok = false;
+        let Some(key) = self.settings.hotkey else { return };
+        self.hotkey_ok = key.register(self.hwnd, HOTKEY_ID);
+        if !self.hotkey_ok {
+            log(format!("hotkey {key} is taken"));
+            let text = if self.zh {
+                format!("快捷键 {key} 已被其他程序占用，可以在设置里换一个。")
+            } else {
+                format!("The shortcut {key} is taken by another program; pick another in Settings.")
+            };
+            self.balloon("QuickPods", &text);
         }
     }
 
@@ -660,7 +692,12 @@ impl App {
                 self.auto_pause.reset();
             }
             SET_LOW_BATTERY => self.settings.low_battery = on,
+            SET_SYSTEM_NOTIFY => self.settings.system_notify = on,
             SET_AUTOSTART => return settings::set_autostart(on),
+            SET_HOTKEY => {
+                self.settings.hotkey = Hotkey::from_control(value as u16);
+                self.apply_hotkey();
+            }
             SET_LANGUAGE => {
                 self.settings.language = settings_window::LANGUAGES.get(value as usize).copied().unwrap_or(Language::System);
                 self.zh = self.settings.language.is_chinese();
@@ -682,8 +719,10 @@ impl App {
                     auto_connect: self.settings.auto_connect,
                     auto_pause: self.settings.auto_pause,
                     low_battery: self.settings.low_battery,
+                    system_notify: self.settings.system_notify,
                     autostart: settings::autostart_enabled(),
                     language: self.settings.language,
+                    hotkey: self.settings.hotkey,
                 },
             ),
             // Quit here rather than in WM_DESTROY: this runs with APP borrowed,

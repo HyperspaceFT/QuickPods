@@ -11,6 +11,8 @@ use windows::Win32::System::Registry::{
 };
 use windows::core::{HSTRING, w};
 
+use crate::hotkey::Hotkey;
+
 const RUN_KEY: windows::core::PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: windows::core::PCWSTR = w!("QuickPods");
 
@@ -44,12 +46,16 @@ pub struct Settings {
     pub auto_pause: bool,
     /// Notify when a bud in use drops to 20 % and to 10 %.
     pub low_battery: bool,
+    /// Windows' own notifications instead of the animated card.
+    pub system_notify: bool,
     pub language: Language,
+    /// Global shortcut that connects / disconnects; None turns it off.
+    pub hotkey: Option<Hotkey>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { device: None, auto_connect: false, auto_pause: false, low_battery: true, language: Language::System }
+        Settings { device: None, auto_connect: false, auto_pause: false, low_battery: true, system_notify: false, language: Language::System, hotkey: Some(Hotkey::DEFAULT) }
     }
 }
 
@@ -68,6 +74,10 @@ impl Settings {
                 "auto_connect" => s.auto_connect = value.trim() == "1",
                 "auto_pause" => s.auto_pause = value.trim() == "1",
                 "low_battery" => s.low_battery = value.trim() == "1",
+                "system_notify" => s.system_notify = value.trim() == "1",
+                // Empty turns the shortcut off; something unreadable keeps the default.
+                "hotkey" if value.trim().is_empty() => s.hotkey = None,
+                "hotkey" => s.hotkey = Hotkey::parse(value).or(s.hotkey),
                 "language" => {
                     s.language = match value.trim() {
                         "zh" => Language::Chinese,
@@ -93,12 +103,15 @@ impl Settings {
         text.push_str(&format!("auto_connect={}\n", self.auto_connect as u8));
         text.push_str(&format!("auto_pause={}\n", self.auto_pause as u8));
         text.push_str(&format!("low_battery={}\n", self.low_battery as u8));
+        text.push_str(&format!("system_notify={}\n", self.system_notify as u8));
         let language = match self.language {
             Language::System => "system",
             Language::Chinese => "zh",
             Language::English => "en",
         };
         text.push_str(&format!("language={language}\n"));
+        let hotkey = self.hotkey.map(|k| k.to_string()).unwrap_or_default();
+        text.push_str(&format!("hotkey={hotkey}\n"));
         let _ = std::fs::write(p, text);
     }
 }

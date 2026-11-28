@@ -4,6 +4,7 @@
 mod audio;
 mod autopause;
 mod ble;
+mod hotkey;
 mod log;
 mod media;
 mod popup;

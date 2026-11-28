@@ -13,15 +13,18 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Foundation::COLORREF;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::{ICC_HOTKEY_CLASS, INITCOMMONCONTROLSEX, InitCommonControlsEx};
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, SystemParametersInfoForDpi};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, w};
 
+use crate::hotkey::Hotkey;
 use crate::settings::Language;
 
 /// Posted to the tray window when a setting changes: WPARAM is one of the
-/// SET_* ids, LPARAM the new value (0 / 1, or LANG_* for the language).
+/// SET_* ids, LPARAM the new value (0 / 1, the LANGUAGES index for the
+/// language, the hotkey control's word for the shortcut, 0 for none).
 pub const WM_SETTING: u32 = WM_APP + 10;
 pub const SET_AUTO_CONNECT: usize = 101;
 pub const SET_AUTO_PAUSE: usize = 102;
@@ -29,6 +32,18 @@ pub const SET_LOW_BATTERY: usize = 103;
 pub const SET_AUTOSTART: usize = 104;
 pub const SET_LANGUAGE: usize = 105;
 const ID_LOG_FOLDER: usize = 106;
+pub const SET_HOTKEY: usize = 107;
+pub const SET_SYSTEM_NOTIFY: usize = 108;
+
+/// The hotkey control's messages (commctrl.h).
+const HKM_SETHOTKEY: u32 = WM_USER + 1;
+const HKM_GETHOTKEY: u32 = WM_USER + 2;
+const HKM_SETRULES: u32 = WM_USER + 3;
+/// Rejected combinations (no modifier, Shift alone), and what they become.
+const HKCOMB_NONE: usize = 0x01;
+const HKCOMB_S: usize = 0x02;
+const HOTKEYF_CONTROL_ALT: isize = 0x02 | 0x04;
+const EN_CHANGE: u32 = 0x0300;
 
 /// Language values in the combo box, in this order, and in WM_SETTING.
 pub const LANGUAGES: [Language; 3] = [Language::System, Language::Chinese, Language::English];
@@ -38,8 +53,10 @@ pub struct Values {
     pub auto_connect: bool,
     pub auto_pause: bool,
     pub low_battery: bool,
+    pub system_notify: bool,
     pub autostart: bool,
     pub language: Language,
+    pub hotkey: Option<Hotkey>,
 }
 
 #[derive(Clone, Copy)]
@@ -49,6 +66,8 @@ enum Item {
     /// Grey explanation under the checkbox above it.
     Note(&'static str, &'static str),
     Language,
+    /// Label and hotkey control for the connect / disconnect shortcut.
+    Hotkey,
     Footer,
 }
 
@@ -63,8 +82,16 @@ const ITEMS: &[Item] = &[
     Item::Check(SET_AUTO_PAUSE, "摘下耳机时暂停播放（实验性）", "Pause when an AirPod is removed (experimental)"),
     Item::Note("戴回去后继续播放；两只都摘下时只暂停。AirPods 只及时报告正在广播的那一只，另一只常常延迟几十秒或检测不到。", "Resumes when you put it back; taking both out only pauses. AirPods report only the bud that is broadcasting promptly; the other is often tens of seconds late or missed."),
     Item::Header("通知", "Notifications"),
+    Item::Check(SET_SYSTEM_NOTIFY, "使用 Windows 自带通知", "Use Windows notifications"),
+    Item::Note("不弹出托盘旁的动画卡片，改用系统通知（会留在通知中心里）。", "Shows Windows' own notifications, which stay in the notification center, instead of the animated card by the tray."),
     Item::Check(SET_LOW_BATTERY, "低电量提醒", "Low battery alerts"),
     Item::Note("耳机电量降到 20% 和 10% 时各提醒一次。", "One alert each at 20 % and 10 %."),
+    Item::Header("快捷键", "Shortcut"),
+    Item::Hotkey,
+    Item::Note(
+        "在任何程序里按下都能连接或断开。点一下输入框，再按新的组合键即可更改；按退格键清除就关闭快捷键。",
+        "Connects or disconnects from any app. Click the box and press a new combination to change it; Backspace turns it off.",
+    ),
     Item::Header("通用", "General"),
     Item::Check(SET_AUTOSTART, "开机启动", "Start with Windows"),
     Item::Language,
@@ -108,6 +135,8 @@ pub fn open(tray: HWND, values: Values) {
             return;
         }
         let Ok(instance) = GetModuleHandleW(None) else { return };
+        let common = INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_HOTKEY_CLASS };
+        let _ = InitCommonControlsEx(&common);
         let class = WNDCLASSW {
             lpfnWndProc: Some(wndproc),
             hInstance: instance.into(),
@@ -163,6 +192,10 @@ pub fn open(tray: HWND, values: Values) {
                     child(w!("STATIC"), SS_NOPREFIX, 0),
                     Some(child(w!("COMBOBOX"), CBS_DROPDOWNLIST as u32 | WS_VSCROLL.0 | WS_TABSTOP.0, SET_LANGUAGE)),
                 ),
+                Item::Hotkey => (
+                    child(w!("STATIC"), SS_NOPREFIX, 0),
+                    Some(child(w!("msctls_hotkey32"), WS_BORDER.0 | WS_TABSTOP.0, SET_HOTKEY)),
+                ),
                 Item::Footer => (
                     child(w!("STATIC"), SS_NOPREFIX, 0),
                     Some(child(w!("BUTTON"), BS_PUSHBUTTON as u32 | WS_TABSTOP.0, ID_LOG_FOLDER)),
@@ -173,9 +206,15 @@ pub fn open(tray: HWND, values: Values) {
                     SET_AUTO_CONNECT => values.auto_connect,
                     SET_AUTO_PAUSE => values.auto_pause,
                     SET_LOW_BATTERY => values.low_battery,
+                    SET_SYSTEM_NOTIFY => values.system_notify,
                     _ => values.autostart,
                 };
                 SendMessageW(first, BM_SETCHECK, Some(WPARAM(on as usize)), None);
+            }
+            if let (Item::Hotkey, Some(control)) = (item, second) {
+                SendMessageW(control, HKM_SETRULES, Some(WPARAM(HKCOMB_NONE | HKCOMB_S)), Some(LPARAM(HOTKEYF_CONTROL_ALT)));
+                let word = values.hotkey.map(Hotkey::to_control).unwrap_or(0);
+                SendMessageW(control, HKM_SETHOTKEY, Some(WPARAM(word as usize)), None);
             }
             controls.push((item, first, second));
         }
@@ -217,6 +256,7 @@ impl Window {
                 let text = match item {
                     Item::Header(zh, en) | Item::Check(_, zh, en) | Item::Note(zh, en) => self.t(zh, en).to_string(),
                     Item::Language => self.t("语言", "Language").to_string(),
+                    Item::Hotkey => self.t("连接 / 断开", "Connect / disconnect").to_string(),
                     Item::Footer => format!("{} {}", self.t("版本", "Version"), env!("CARGO_PKG_VERSION")),
                 };
                 let _ = SetWindowTextW(first, &HSTRING::from(text));
@@ -325,6 +365,13 @@ impl Window {
                         }
                         y += px(32);
                     }
+                    Item::Hotkey => {
+                        place(first, margin, y + px(4), px(150), px(20), self.font);
+                        if let Some(control) = second {
+                            place(control, margin + px(156), y, px(180), px(26), self.font);
+                        }
+                        y += px(32);
+                    }
                     Item::Footer => {
                         y += px(18);
                         place(first, margin, y + px(6), px(180), px(20), self.font);
@@ -368,7 +415,7 @@ impl Window {
     fn on_command(&mut self, id: usize, code: u32) {
         unsafe {
             match id {
-                SET_AUTO_CONNECT | SET_AUTO_PAUSE | SET_LOW_BATTERY | SET_AUTOSTART if code == BN_CLICKED => {
+                SET_AUTO_CONNECT | SET_AUTO_PAUSE | SET_LOW_BATTERY | SET_SYSTEM_NOTIFY | SET_AUTOSTART if code == BN_CLICKED => {
                     let Some(&(_, button, _)) = self.controls.iter().find(|(item, ..)| matches!(item, Item::Check(i, ..) if *i == id)) else {
                         return;
                     };
@@ -387,6 +434,18 @@ impl Window {
                     self.apply_texts();
                     self.layout(None);
                     let _ = PostMessageW(Some(self.tray), WM_SETTING, WPARAM(SET_LANGUAGE), LPARAM(index));
+                }
+                SET_HOTKEY if code == EN_CHANGE => {
+                    let Some(control) = self.controls.iter().find_map(|(item, _, second)| matches!(item, Item::Hotkey).then_some(*second).flatten())
+                    else {
+                        return;
+                    };
+                    let word = SendMessageW(control, HKM_GETHOTKEY, None, None).0 as u16;
+                    // Modifiers held without a key yet: the combination is still being typed.
+                    if word & 0xFF == 0 && word != 0 {
+                        return;
+                    }
+                    let _ = PostMessageW(Some(self.tray), WM_SETTING, WPARAM(SET_HOTKEY), LPARAM(word as isize));
                 }
                 ID_LOG_FOLDER if code == BN_CLICKED => {
                     if let Some(dir) = std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("QuickPods")) {
