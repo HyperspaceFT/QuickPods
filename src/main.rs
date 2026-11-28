@@ -24,6 +24,7 @@ fn main() -> windows::core::Result<()> {
         // One instance per user session; the handle lives until the process exits.
         let _instance = CreateMutexW(None, true, w!("Local\\QuickPods.SingleInstance"))?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
+            tray::notify_running_instance();
             return Ok(());
         }
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;

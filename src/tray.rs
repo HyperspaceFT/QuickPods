@@ -28,6 +28,9 @@ use crate::settings::{self, Settings};
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_BLE: u32 = WM_APP + 2;
 const WM_OP_DONE: u32 = WM_APP + 3;
+/// Posted by a second copy that found this one already running.
+const WM_SECOND_INSTANCE: u32 = WM_APP + 4;
+const CLASS_NAME: PCWSTR = w!("QuickPodsTray");
 const TIMER_STATUS: usize = 1;
 const STATUS_INTERVAL_MS: u32 = 3000;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(40);
@@ -150,7 +153,7 @@ pub fn run() -> windows::core::Result<()> {
         let class = WNDCLASSW {
             lpfnWndProc: Some(wndproc),
             hInstance: instance.into(),
-            lpszClassName: w!("QuickPodsTray"),
+            lpszClassName: CLASS_NAME,
             ..Default::default()
         };
         RegisterClassW(&class);
@@ -158,7 +161,7 @@ pub fn run() -> windows::core::Result<()> {
         // TaskbarCreated broadcast after Explorer restarts.
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
-            w!("QuickPodsTray"),
+            CLASS_NAME,
             w!("QuickPods"),
             WINDOW_STYLE(0),
             0,
@@ -171,6 +174,9 @@ pub fn run() -> windows::core::Result<()> {
             None,
         )?;
         HWND_RAW.store(hwnd.0 as isize, Ordering::SeqCst);
+        // Lets a second copy reach this one even when only one of them runs
+        // elevated (UIPI drops posted messages from lower integrity otherwise).
+        let _ = ChangeWindowMessageFilterEx(hwnd, WM_SECOND_INSTANCE, MSGFLT_ALLOW, None);
 
         let mut app = App {
             hwnd,
@@ -187,6 +193,7 @@ pub fn run() -> windows::core::Result<()> {
             icon_off: load_icon(instance.into(), 2),
             _watcher: None,
         };
+        settings::refresh_autostart();
         app.rediscover();
         app._watcher = ble::start(|ad| {
             if let Ok(mut ads) = ADS.lock() {
@@ -213,6 +220,16 @@ pub fn run() -> windows::core::Result<()> {
         });
     }
     Ok(())
+}
+
+/// Called by a second copy before it exits: the running copy says so in a
+/// notification, instead of the second launch silently doing nothing.
+pub fn notify_running_instance() {
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(CLASS_NAME, None) {
+            let _ = PostMessageW(Some(hwnd), WM_SECOND_INSTANCE, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 fn post(msg: u32) {
@@ -250,6 +267,7 @@ impl App {
             WM_TIMER => self.refresh_status(),
             WM_BLE => self.on_advertisements(),
             WM_OP_DONE => self.on_op_done(),
+            WM_SECOND_INSTANCE => self.on_second_instance(),
             WM_DESTROY => unsafe { PostQuitMessage(0) },
             m if m == self.taskbar_created => self.add_icon(),
             _ => return false,
@@ -332,6 +350,16 @@ impl App {
         self.refresh_status();
     }
 
+    fn on_second_instance(&self) {
+        let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+        let text = if self.zh {
+            format!("已经在托盘里运行了。正在运行的是：\n{exe}")
+        } else {
+            format!("Already running in the tray, from:\n{exe}")
+        };
+        self.balloon("QuickPods", &text);
+    }
+
     fn on_advertisements(&mut self) {
         let ads: Vec<PodsAdvertisement> = ADS.lock().map(|mut a| std::mem::take(&mut *a)).unwrap_or_default();
         let Some(headset) = self.selected().cloned() else { return };
@@ -405,8 +433,13 @@ impl App {
                 self.settings.save();
             }
             ID_AUTOSTART => settings::set_autostart(!settings::autostart_enabled()),
+            // Quit here rather than in WM_DESTROY: this runs inside handle(),
+            // so the WM_DESTROY that DestroyWindow sends finds APP borrowed and
+            // goes to DefWindowProc, and the process would stay alive.
             ID_EXIT => unsafe {
+                self.remove_icon();
                 let _ = DestroyWindow(self.hwnd);
+                PostQuitMessage(0);
             },
             c if c >= ID_DEVICE_BASE && c < ID_DEVICE_BASE + self.headsets.len() => {
                 self.settings.device = Some(self.headsets[c - ID_DEVICE_BASE].address);

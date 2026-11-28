@@ -66,6 +66,15 @@ pub fn autostart_enabled() -> bool {
     found == ERROR_SUCCESS
 }
 
+/// Points an existing "start with Windows" entry at this copy of the exe, so
+/// that moving the exe (into Program Files, say) does not leave Windows
+/// starting the old copy.
+pub fn refresh_autostart() {
+    if autostart_enabled() {
+        set_autostart(true);
+    }
+}
+
 pub fn set_autostart(enable: bool) {
     let Some(key) = open_run_key(KEY_SET_VALUE | KEY_READ) else { return };
     unsafe {

@@ -1,6 +1,6 @@
 [package]
 name = "quickpods"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Fast AirPods connect / disconnect and battery levels from the Windows tray"
 license = "GPL-3.0-only"
