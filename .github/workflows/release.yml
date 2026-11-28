@@ -1,11 +1,11 @@
 # Builds quickpods.exe from a version tag on GitHub's own runner, signs a
-# build provenance attestation for it, and publishes the pre-release.
+# build provenance attestation for it, and publishes the release.
 #
 # To release: bump the version in Cargo.toml and assets/quickpods.manifest,
 # commit and push, then push an annotated tag whose message is the release
 # notes (verbatim keeps "###" headings, which git would strip as comments):
-#   git tag -a v0.3.2 --cleanup=verbatim -F notes.md
-#   git push origin v0.3.2
+#   git tag -a v1.0.1 --cleanup=verbatim -F notes.md
+#   git push origin v1.0.1
 # Anyone can then check a download with:
 #   gh attestation verify quickpods.exe --repo HyperspaceFT/QuickPods
 #
@@ -76,4 +76,4 @@ jobs:
           $tag = gh api "repos/$env:GITHUB_REPOSITORY/git/tags/$($ref.object.sha)" | ConvertFrom-Json
           $notes = $tag.message.TrimEnd() + "`n`nSHA-256 (``quickpods.exe``): ``$env:HASH``"
           Set-Content -Path "$env:RUNNER_TEMP\notes.md" -Value $notes -Encoding utf8NoBOM
-          gh release create $env:GITHUB_REF_NAME target\release\quickpods.exe --repo $env:GITHUB_REPOSITORY --prerelease --title $env:GITHUB_REF_NAME --notes-file "$env:RUNNER_TEMP\notes.md" --verify-tag
+          gh release create $env:GITHUB_REF_NAME target\release\quickpods.exe --repo $env:GITHUB_REPOSITORY --title $env:GITHUB_REF_NAME --notes-file "$env:RUNNER_TEMP\notes.md" --verify-tag
