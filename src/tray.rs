@@ -286,15 +286,54 @@ fn post(msg: u32) {
     }
 }
 
+enum Handled {
+    Yes,
+    No,
+    /// The tray menu, to be shown with APP released.
+    Menu(Menu),
+}
+
+/// A built tray menu, and the headset address behind each device item.
+struct Menu {
+    handle: HMENU,
+    devices: Vec<u64>,
+}
+
+fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    APP.with(|cell| {
+        // Re-entrancy (messages sent while a handler runs) finds the cell
+        // borrowed; the caller then falls back to DefWindowProc.
+        let mut guard = cell.try_borrow_mut().ok()?;
+        guard.as_mut().map(f)
+    })
+}
+
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let handled = APP.with(|cell| {
-        // Re-entrancy (e.g. messages pumped by TrackPopupMenu) finds the cell
-        // borrowed; those messages fall through to DefWindowProc.
-        let Ok(mut guard) = cell.try_borrow_mut() else { return false };
-        let Some(app) = guard.as_mut() else { return false };
-        app.handle(msg, wparam, lparam)
-    });
-    if handled { LRESULT(0) } else { unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) } }
+    match with_app(|app| app.handle(msg, wparam, lparam)) {
+        Some(Handled::Yes) => LRESULT(0),
+        Some(Handled::Menu(menu)) => {
+            // TrackPopupMenu runs its own message loop until the menu closes.
+            // With APP released, what arrives meanwhile (a finished connect,
+            // advertisements, the status timer) is handled, not dropped.
+            let cmd = track_menu(hwnd, menu.handle);
+            with_app(|app| app.on_command(cmd, &menu.devices));
+            LRESULT(0)
+        }
+        Some(Handled::No) | None => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// Shows the menu at the cursor and returns the chosen item (0 for none).
+fn track_menu(hwnd: HWND, menu: HMENU) -> usize {
+    unsafe {
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        // Required so the menu closes when the user clicks elsewhere.
+        let _ = SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, pt.x, pt.y, None, hwnd, None).0 as usize;
+        let _ = DestroyMenu(menu);
+        cmd
+    }
 }
 
 impl App {
@@ -302,12 +341,12 @@ impl App {
         if self.zh { zh } else { en }
     }
 
-    fn handle(&mut self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
+    fn handle(&mut self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Handled {
         match msg {
             WM_SETTING => self.on_setting(wparam.0, lparam.0),
             WM_TRAY => match lparam.0 as u32 {
                 WM_LBUTTONUP => self.toggle(),
-                WM_RBUTTONUP => self.show_menu(),
+                WM_RBUTTONUP => return self.build_menu().map_or(Handled::Yes, Handled::Menu),
                 _ => {}
             },
             WM_TIMER => self.refresh_status(),
@@ -316,9 +355,9 @@ impl App {
             WM_SECOND_INSTANCE => self.on_second_instance(),
             WM_DESTROY => unsafe { PostQuitMessage(0) },
             m if m == self.taskbar_created => self.add_icon(),
-            _ => return false,
+            _ => return Handled::No,
         }
-        true
+        Handled::Yes
     }
 
     fn selected(&self) -> Option<&Headset> {
@@ -579,11 +618,11 @@ impl App {
         self.balloon(title, text);
     }
 
-    fn show_menu(&mut self) {
+    fn build_menu(&mut self) -> Option<Menu> {
         self.rediscover();
         self.refresh_status();
         unsafe {
-            let Ok(menu) = CreatePopupMenu() else { return };
+            let menu = CreatePopupMenu().ok()?;
             let selected = self.selected().map(|h| h.address);
             for (i, h) in self.headsets.iter().enumerate() {
                 let flags = if Some(h.address) == selected { MF_STRING | MF_CHECKED } else { MF_STRING };
@@ -607,14 +646,7 @@ impl App {
             let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, &HSTRING::from(self.t("设置…", "Settings…")));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, ID_EXIT, &HSTRING::from(self.t("退出", "Exit")));
-
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            // Required so the menu closes when the user clicks elsewhere.
-            let _ = SetForegroundWindow(self.hwnd);
-            let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, pt.x, pt.y, None, self.hwnd, None).0 as usize;
-            let _ = DestroyMenu(menu);
-            self.on_command(cmd);
+            Some(Menu { handle: menu, devices: self.headsets.iter().map(|h| h.address).collect() })
         }
     }
 
@@ -639,7 +671,9 @@ impl App {
         self.settings.save();
     }
 
-    fn on_command(&mut self, cmd: usize) {
+    /// A tray menu choice; `devices` are the headsets the menu listed, which
+    /// may no longer match self.headsets after the menu was open a while.
+    fn on_command(&mut self, cmd: usize, devices: &[u64]) {
         match cmd {
             ID_TOGGLE => self.toggle(),
             ID_SETTINGS => settings_window::open(
@@ -652,7 +686,7 @@ impl App {
                     language: self.settings.language,
                 },
             ),
-            // Quit here rather than in WM_DESTROY: this runs inside handle(),
+            // Quit here rather than in WM_DESTROY: this runs with APP borrowed,
             // so the WM_DESTROY that DestroyWindow sends finds APP borrowed and
             // goes to DefWindowProc, and the process would stay alive.
             ID_EXIT => unsafe {
@@ -660,8 +694,8 @@ impl App {
                 let _ = DestroyWindow(self.hwnd);
                 PostQuitMessage(0);
             },
-            c if c >= ID_DEVICE_BASE && c < ID_DEVICE_BASE + self.headsets.len() => {
-                let address = self.headsets[c - ID_DEVICE_BASE].address;
+            c if c >= ID_DEVICE_BASE && c < ID_DEVICE_BASE + devices.len() => {
+                let address = devices[c - ID_DEVICE_BASE];
                 self.settings.device = Some(address);
                 self.settings.save();
                 // Picking the headset already in use keeps what is known about it.
