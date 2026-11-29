@@ -4,6 +4,7 @@
 //! It follows Windows' app light / dark mode, also while open.
 
 use std::cell::{Cell, RefCell};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicIsize, Ordering};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -41,6 +42,31 @@ const ID_LOG_FOLDER: usize = 106;
 const ID_NOTE: usize = 200;
 pub const SET_HOTKEY: usize = 107;
 pub const SET_SYSTEM_NOTIFY: usize = 108;
+pub const SET_GAME_MIC: usize = 109;
+/// Text settings: LPARAM is 0 and the text waits in TEXTS (take_text).
+pub const SET_GAME_APPS: usize = 110;
+pub const SET_GAME_MIC_DEVICE: usize = 111;
+
+/// Text values on their way to the tray window: a posted message carries only
+/// a number, and a pointer in it would trust whoever posts the message.
+static TEXTS: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
+
+/// The latest text sent for setting `id`, if any.
+pub fn take_text(id: usize) -> Option<String> {
+    let mut texts = TEXTS.lock().ok()?;
+    let latest = texts.iter().rposition(|(i, _)| *i == id).map(|at| texts[at].1.clone());
+    texts.retain(|(i, _)| *i != id);
+    latest
+}
+
+fn send_text(tray: HWND, id: usize, text: String) {
+    if let Ok(mut texts) = TEXTS.lock() {
+        texts.push((id, text));
+    }
+    unsafe {
+        let _ = PostMessageW(Some(tray), WM_SETTING, WPARAM(id), LPARAM(0));
+    }
+}
 
 /// The hotkey control's messages (commctrl.h).
 const HKM_SETHOTKEY: u32 = WM_USER + 1;
@@ -64,6 +90,13 @@ pub struct Values {
     pub autostart: bool,
     pub language: Language,
     pub hotkey: Option<Hotkey>,
+    pub game_mic: bool,
+    /// As shown in the box: "cs2.exe; ...".
+    pub game_apps: String,
+    /// Microphones that can stand in for a headset's (id, name).
+    pub microphones: Vec<(String, String)>,
+    /// The one chosen; None is automatic.
+    pub game_mic_device: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -75,6 +108,10 @@ enum Item {
     Language,
     /// Label and hotkey control for the connect / disconnect shortcut.
     Hotkey,
+    /// Label and box for the programs that count as games.
+    GameApps,
+    /// Label and list for the microphone used in games.
+    GameMic,
     Footer,
 }
 
@@ -87,10 +124,18 @@ const ITEMS: &[Item] = &[
     ),
     Item::Header("播放", "Playback"),
     Item::Check(SET_AUTO_PAUSE, "摘下耳机时暂停播放（实验性）", "Pause when an AirPod is removed (experimental)"),
-    Item::Note("戴回去后继续播放；两只都摘下时只暂停。AirPods 只及时报告正在广播的那一只，另一只常常延迟几十秒或检测不到。", "Resumes when you put it back; taking both out only pauses. AirPods report only the bud that is broadcasting promptly; the other is often tens of seconds late or missed."),
+    Item::Note("戴回去后继续播放；两只都摘下时只暂停。AirPods 只及时报告正在广播的那一只，另一只常常延迟几十秒或检测不到。", "Resumes when it goes back; taking both out only pauses. Only the bud that is broadcasting reports promptly; the other is often late or missed."),
+    Item::Header("游戏", "Games"),
+    Item::Check(SET_GAME_MIC, "玩游戏时改用电脑的麦克风", "Use the computer's microphone in games"),
+    Item::Note(
+        "蓝牙耳机开麦会切到单声道的免提。下面的程序运行时临时改用电脑的麦克风，耳机保持立体声，退出后换回来。多个程序用分号隔开。",
+        "A Bluetooth headset's microphone makes it mono. While a program below runs, the computer's is used instead; separate programs with semicolons.",
+    ),
+    Item::GameApps,
+    Item::GameMic,
     Item::Header("通知", "Notifications"),
     Item::Check(SET_SYSTEM_NOTIFY, "使用 Windows 自带通知", "Use Windows notifications"),
-    Item::Note("不弹出托盘旁的动画卡片，改用系统通知（会留在通知中心里）。", "Shows Windows' own notifications, which stay in the notification center, instead of the animated card by the tray."),
+    Item::Note("不弹出托盘旁的动画卡片，改用系统通知（会留在通知中心里）。", "Windows' own notifications, kept in the notification center."),
     Item::Check(SET_LOW_BATTERY, "低电量提醒", "Low battery alerts"),
     Item::Note("耳机电量降到 20% 和 10% 时各提醒一次。", "One alert each at 20 % and 10 %."),
     Item::Header("快捷键", "Shortcut"),
@@ -106,7 +151,7 @@ const ITEMS: &[Item] = &[
 ];
 
 /// Client width and margins in DIPs.
-const WIDTH: i32 = 420;
+const WIDTH: i32 = 480;
 const MARGIN: i32 = 20;
 /// Notes line up with the checkbox text, not the box.
 const NOTE_INDENT: i32 = 22;
@@ -189,6 +234,10 @@ struct Window {
     bold: HFONT,
     /// One control per item; the language row and footer also have a second one.
     controls: Vec<(Item, HWND, Option<HWND>)>,
+    /// What the game microphone list offers after "automatic" (id, name),
+    /// and what is chosen.
+    microphones: Vec<(String, String)>,
+    game_mic_device: Option<String>,
 }
 
 /// Opens the window, or brings it forward when it is already open.
@@ -264,6 +313,19 @@ pub fn open(tray: HWND, values: Values) {
                     child(w!("STATIC"), SS_NOPREFIX, 0),
                     Some(child(w!("msctls_hotkey32"), WS_BORDER.0 | WS_TABSTOP.0, SET_HOTKEY)),
                 ),
+                Item::GameApps => {
+                    const ES_AUTOHSCROLL: u32 = 0x80;
+                    // The label first: screen readers name a box after the label before it.
+                    let label = child(w!("STATIC"), SS_NOPREFIX, 0);
+                    let edit = child(w!("EDIT"), ES_AUTOHSCROLL | WS_BORDER.0 | WS_TABSTOP.0, SET_GAME_APPS);
+                    // Set before WINDOW exists, so the EN_CHANGE it causes is not sent on.
+                    let _ = SetWindowTextW(edit, &HSTRING::from(values.game_apps.as_str()));
+                    (label, Some(edit))
+                }
+                Item::GameMic => (
+                    child(w!("STATIC"), SS_NOPREFIX, 0),
+                    Some(child(w!("COMBOBOX"), CBS_DROPDOWNLIST as u32 | WS_VSCROLL.0 | WS_TABSTOP.0, SET_GAME_MIC_DEVICE)),
+                ),
                 Item::Footer => (
                     child(w!("STATIC"), SS_NOPREFIX, 0),
                     Some(child(w!("BUTTON"), BS_PUSHBUTTON as u32 | WS_TABSTOP.0, ID_LOG_FOLDER)),
@@ -275,6 +337,7 @@ pub fn open(tray: HWND, values: Values) {
                     SET_AUTO_PAUSE => values.auto_pause,
                     SET_LOW_BATTERY => values.low_battery,
                     SET_SYSTEM_NOTIFY => values.system_notify,
+                    SET_GAME_MIC => values.game_mic,
                     _ => values.autostart,
                 };
                 SendMessageW(first, BM_SETCHECK, Some(WPARAM(on as usize)), None);
@@ -297,6 +360,8 @@ pub fn open(tray: HWND, values: Values) {
             font: HFONT::default(),
             bold: HFONT::default(),
             controls,
+            microphones: values.microphones,
+            game_mic_device: values.game_mic_device,
         };
         window.apply_theme();
         window.apply_texts();
@@ -319,6 +384,11 @@ impl Window {
         if self.zh { zh } else { en }
     }
 
+    /// The second control of the first item that matches.
+    fn second(&self, which: impl Fn(Item) -> bool) -> Option<HWND> {
+        self.controls.iter().find_map(|&(item, _, second)| which(item).then_some(second).flatten())
+    }
+
     fn apply_texts(&self) {
         unsafe {
             let _ = SetWindowTextW(self.hwnd, &HSTRING::from(self.t("QuickPods 设置", "QuickPods Settings")));
@@ -327,6 +397,8 @@ impl Window {
                     Item::Header(zh, en) | Item::Check(_, zh, en) | Item::Note(zh, en) => self.t(zh, en).to_string(),
                     Item::Language => self.t("语言", "Language").to_string(),
                     Item::Hotkey => self.t("连接 / 断开", "Connect / disconnect").to_string(),
+                    Item::GameApps => self.t("程序", "Programs").to_string(),
+                    Item::GameMic => self.t("改用的麦克风", "Microphone").to_string(),
                     Item::Footer => format!("{} {}", self.t("版本", "Version"), env!("CARGO_PKG_VERSION")),
                 };
                 let _ = SetWindowTextW(first, &HSTRING::from(text));
@@ -338,6 +410,27 @@ impl Window {
                             SendMessageW(combo, CB_ADDSTRING, None, Some(LPARAM(label.as_ptr() as isize)));
                         }
                         let index = LANGUAGES.iter().position(|l| *l == self.language).unwrap_or(0);
+                        SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(index)), None);
+                    }
+                    (Item::GameMic, Some(combo)) => {
+                        SendMessageW(combo, CB_RESETCONTENT, None, None);
+                        let mut labels = vec![self.t("自动（电脑自带的麦克风）", "Automatic (built-in microphone)").to_string()];
+                        labels.extend(self.microphones.iter().map(|(_, name)| name.clone()));
+                        // A chosen microphone that is not connected now stays chosen.
+                        let mut index = 0;
+                        if let Some(chosen) = &self.game_mic_device {
+                            index = match self.microphones.iter().position(|(id, _)| id == chosen) {
+                                Some(i) => i + 1,
+                                None => {
+                                    labels.push(self.t("已选的麦克风（未连接）", "Chosen microphone (not connected)").to_string());
+                                    labels.len() - 1
+                                }
+                            };
+                        }
+                        for label in labels {
+                            let label = HSTRING::from(label);
+                            SendMessageW(combo, CB_ADDSTRING, None, Some(LPARAM(label.as_ptr() as isize)));
+                        }
                         SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(index)), None);
                     }
                     (Item::Footer, Some(button)) => {
@@ -369,7 +462,7 @@ impl Window {
                     (Item::Footer, Some(push)) => {
                         let _ = SetWindowTheme(push, button, PCWSTR::null());
                     }
-                    (Item::Language, Some(list)) => {
+                    (Item::Language | Item::GameMic | Item::GameApps, Some(list)) => {
                         let _ = SetWindowTheme(list, combo, PCWSTR::null());
                     }
                     _ => {}
@@ -441,7 +534,7 @@ impl Window {
                 match item {
                     Item::Header(..) => {
                         if index > 0 {
-                            y += px(14);
+                            y += px(10);
                         }
                         place(first, margin, y, inner, px(20), self.bold);
                         y += px(26);
@@ -469,6 +562,17 @@ impl Window {
                         place(first, margin, y + px(4), px(150), px(20), self.font);
                         if let Some(control) = second {
                             place(control, margin + px(156), y, px(180), px(26), self.font);
+                        }
+                        y += px(32);
+                    }
+                    // Under the checkbox, lined up with its text like the notes.
+                    Item::GameApps | Item::GameMic => {
+                        let (x, label) = (margin + px(NOTE_INDENT), px(96));
+                        place(first, x, y + px(4), label, px(20), self.font);
+                        if let Some(control) = second {
+                            let left = x + label + px(6);
+                            let height = if matches!(item, Item::GameMic) { px(200) } else { px(24) };
+                            place(control, left, y, margin + inner - left, height, self.font);
                         }
                         y += px(32);
                     }
@@ -515,7 +619,30 @@ impl Window {
     fn on_command(&mut self, id: usize, code: u32) {
         unsafe {
             match id {
-                SET_AUTO_CONNECT | SET_AUTO_PAUSE | SET_LOW_BATTERY | SET_SYSTEM_NOTIFY | SET_AUTOSTART if code == BN_CLICKED => {
+                SET_GAME_APPS if code == EN_CHANGE => {
+                    let Some(edit) = self.second(|item| matches!(item, Item::GameApps)) else { return };
+                    let len = GetWindowTextLengthW(edit);
+                    let mut buffer = vec![0u16; len as usize + 1];
+                    let copied = GetWindowTextW(edit, &mut buffer);
+                    send_text(self.tray, SET_GAME_APPS, String::from_utf16_lossy(&buffer[..copied.max(0) as usize]));
+                }
+                SET_GAME_MIC_DEVICE if code == CBN_SELCHANGE => {
+                    let Some(combo) = self.second(|item| matches!(item, Item::GameMic)) else { return };
+                    let index = SendMessageW(combo, CB_GETCURSEL, None, None).0;
+                    // 0 is automatic; past the list is a chosen one that is not connected (unchanged).
+                    let chosen = match index {
+                        0 => None,
+                        i => match self.microphones.get(i as usize - 1) {
+                            Some((id, _)) => Some(id.clone()),
+                            None => return,
+                        },
+                    };
+                    self.game_mic_device = chosen.clone();
+                    // Drops a "not connected" entry for the previous choice.
+                    self.apply_texts();
+                    send_text(self.tray, SET_GAME_MIC_DEVICE, chosen.unwrap_or_default());
+                }
+                SET_AUTO_CONNECT | SET_AUTO_PAUSE | SET_LOW_BATTERY | SET_SYSTEM_NOTIFY | SET_GAME_MIC | SET_AUTOSTART if code == BN_CLICKED => {
                     let Some(&(_, button, _)) = self.controls.iter().find(|(item, ..)| matches!(item, Item::Check(i, ..) if *i == id)) else {
                         return;
                     };
@@ -608,7 +735,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 }
                 return LRESULT(0);
             }
-            // Labels, checkboxes, the hotkey box and the language list.
+            // Labels, checkboxes, the hotkey and program boxes, and the lists.
             WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
                 let dc = HDC(wparam.0 as *mut _);
                 let control = HWND(lparam.0 as *mut _);

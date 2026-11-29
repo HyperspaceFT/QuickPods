@@ -23,14 +23,15 @@ use crate::audio::{AudioStack, ConnectError, Headset, Status};
 use crate::autopause::AutoPause;
 use crate::ble::{self, Battery, PodsAdvertisement, Senders, Wear};
 use crate::darkmenu;
+use crate::gamemic::{self, GameMic};
 use crate::hotkey::{self, Hotkey};
 use crate::log::log;
 use crate::media;
 use crate::popup::{self, Content, Glyph, Ring};
 use crate::settings::{self, Language, Settings};
 use crate::settings_window::{
-    self, SET_AUTO_CONNECT, SET_AUTO_PAUSE, SET_AUTOSTART, SET_HOTKEY, SET_LANGUAGE, SET_LOW_BATTERY, SET_SYSTEM_NOTIFY,
-    WM_SETTING,
+    self, SET_AUTO_CONNECT, SET_AUTO_PAUSE, SET_AUTOSTART, SET_GAME_APPS, SET_GAME_MIC, SET_GAME_MIC_DEVICE, SET_HOTKEY,
+    SET_LANGUAGE, SET_LOW_BATTERY, SET_SYSTEM_NOTIFY, WM_SETTING,
 };
 
 const WM_TRAY: u32 = WM_APP + 1;
@@ -154,6 +155,7 @@ struct App {
     last_status: Option<u8>,
     wear: Option<Wear>,
     auto_pause: AutoPause,
+    game_mic: GameMic,
     /// Lowest level already notified; 100 when none.
     low_notified: u8,
     low_notified_at: Option<Instant>,
@@ -232,6 +234,7 @@ pub fn run() -> windows::core::Result<()> {
             last_status: None,
             wear: None,
             auto_pause: AutoPause::default(),
+            game_mic: GameMic::default(),
             low_notified: 100,
             low_notified_at: None,
             senders: Senders::default(),
@@ -268,7 +271,8 @@ pub fn run() -> windows::core::Result<()> {
             DispatchMessageW(&msg);
         }
         APP.with(|a| {
-            if let Some(app) = a.borrow_mut().take() {
+            if let Some(mut app) = a.borrow_mut().take() {
+                app.game_mic.restore(&mut app.audio);
                 app.remove_icon();
             }
         });
@@ -360,11 +364,17 @@ impl App {
                 WM_RBUTTONUP => return self.build_menu().map_or(Handled::Yes, Handled::Menu),
                 _ => {}
             },
-            WM_TIMER => self.refresh_status(),
+            WM_TIMER => {
+                self.refresh_status();
+                self.update_game_mic();
+            }
             WM_HOTKEY if wparam.0 == HOTKEY_ID as usize => self.toggle(),
             WM_BLE => self.on_advertisements(),
             WM_OP_DONE => self.on_op_done(),
             WM_SECOND_INSTANCE => self.on_second_instance(),
+            // Signing out or shutting down ends the process without the
+            // message loop finishing: put the microphone back now.
+            WM_ENDSESSION if wparam.0 != 0 => self.game_mic.restore(&mut self.audio),
             WM_DESTROY => unsafe { PostQuitMessage(0) },
             m if m == self.taskbar_created => self.add_icon(),
             _ => return Handled::No,
@@ -688,6 +698,13 @@ impl App {
         }
     }
 
+    /// Moves the default microphone off the headset while a listed game runs
+    /// (gamemic.rs); with the feature off, puts back anything still switched.
+    fn update_game_mic(&mut self) {
+        let s = &self.settings;
+        self.game_mic.update(&mut self.audio, s.game_mic, &s.game_apps, s.game_mic_device.as_deref());
+    }
+
     /// Registers the connect / disconnect shortcut, or removes it when off.
     fn apply_hotkey(&mut self) {
         hotkey::unregister(self.hwnd, HOTKEY_ID);
@@ -716,6 +733,24 @@ impl App {
             }
             SET_LOW_BATTERY => self.settings.low_battery = on,
             SET_SYSTEM_NOTIFY => self.settings.system_notify = on,
+            SET_GAME_MIC => {
+                self.settings.game_mic = on;
+                self.update_game_mic();
+            }
+            SET_GAME_APPS => match settings_window::take_text(id) {
+                Some(text) => {
+                    self.settings.game_apps = gamemic::parse_apps(&text);
+                    self.update_game_mic();
+                }
+                None => return,
+            },
+            SET_GAME_MIC_DEVICE => match settings_window::take_text(id) {
+                Some(id) => {
+                    self.settings.game_mic_device = Some(id).filter(|id| !id.is_empty());
+                    self.update_game_mic();
+                }
+                None => return,
+            },
             SET_AUTOSTART => return settings::set_autostart(on),
             SET_HOTKEY => {
                 self.settings.hotkey = Hotkey::from_control(value as u16);
@@ -746,6 +781,17 @@ impl App {
                     autostart: settings::autostart_enabled(),
                     language: self.settings.language,
                     hotkey: self.settings.hotkey,
+                    game_mic: self.settings.game_mic,
+                    game_apps: self.settings.game_apps.join("; "),
+                    microphones: self
+                        .audio
+                        .microphones()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|m| !m.bluetooth)
+                        .map(|m| (m.id, m.name))
+                        .collect(),
+                    game_mic_device: self.settings.game_mic_device.clone(),
                 },
             ),
             // Quit here rather than in WM_DESTROY: this runs with APP borrowed,

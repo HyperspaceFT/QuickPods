@@ -16,11 +16,14 @@ use windows::UI::Color;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{CompositionGraphicsDevice, Compositor, ContainerVisual};
 use windows::Win32::Foundation::{COLORREF, E_UNEXPECTED, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D_SIZE_F, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D_RECT_F, D2D_SIZE_F, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP,
+};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Device,
+    ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget,
 };
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device};
@@ -234,30 +237,46 @@ fn animations_enabled() -> bool {
 
 pub struct Theme {
     pub light: bool,
+    /// Windows' "Transparency effects"; off, the card is opaque.
+    pub transparent: bool,
 }
 
 impl Theme {
     /// The Windows (not app) light / dark setting, which the taskbar follows.
     pub fn current() -> Self {
-        let mut value = 0u32;
-        let mut size = 4u32;
-        let ok = unsafe {
-            RegGetValueW(
-                HKEY_CURRENT_USER,
-                w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
-                w!("SystemUsesLightTheme"),
-                RRF_RT_REG_DWORD,
-                None,
-                Some(&mut value as *mut u32 as *mut _),
-                Some(&mut size),
-            )
+        let read = |name: PCWSTR| {
+            let mut value = 0u32;
+            let mut size = 4u32;
+            let ok = unsafe {
+                RegGetValueW(
+                    HKEY_CURRENT_USER,
+                    w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+                    name,
+                    RRF_RT_REG_DWORD,
+                    None,
+                    Some(&mut value as *mut u32 as *mut _),
+                    Some(&mut size),
+                )
+            };
+            ok.is_ok().then_some(value)
         };
-        Theme { light: ok.is_ok() && value == 1 }
+        Theme { light: read(w!("SystemUsesLightTheme")) == Some(1), transparent: read(w!("EnableTransparency")) != Some(0) }
     }
 
-    /// Laid over the blurred backdrop.
+    /// Laid over the blurred backdrop; thin enough to let it show through.
     fn tint(&self) -> Color {
-        if self.light { Color { A: 165, R: 246, G: 246, B: 248 } } else { Color { A: 165, R: 30, G: 30, B: 32 } }
+        match (self.light, self.transparent) {
+            (true, true) => Color { A: 140, R: 246, G: 246, B: 248 },
+            (false, true) => Color { A: 120, R: 32, G: 32, B: 36 },
+            (true, false) => Color { A: 255, R: 249, G: 249, B: 250 },
+            (false, false) => Color { A: 255, R: 43, G: 43, B: 46 },
+        }
+    }
+
+    /// Light falling on the glass from above: white at the top edge, fading
+    /// out by the middle of the card.
+    fn sheen(&self) -> u8 {
+        if self.light { 70 } else { 28 }
     }
 
     /// Ring fill: green while charging, red at 20 % or below, else the app's blue.
@@ -320,7 +339,21 @@ impl Painter {
     /// One card of `size` px at DPI scale `s`, its top-left at the current origin.
     pub fn paint(&self, dc: &ID2D1DeviceContext, size: Vector2, s: f32, theme: &Theme, content: &Content) -> Result<()> {
         unsafe {
-            let border = dc.CreateSolidColorBrush(&theme.text(if theme.light { 0.10 } else { 0.14 }), None)?;
+            // The edge catches the light at the top and fades toward the bottom.
+            let white = |a: f32| D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a };
+            let (top, bottom) = if theme.light { (theme.text(0.07), theme.text(0.14)) } else { (white(0.26), white(0.08)) };
+            // The render target's simpler overload (the device context has its own).
+            let stops = ID2D1RenderTarget::CreateGradientStopCollection(
+                dc,
+                &[D2D1_GRADIENT_STOP { position: 0.0, color: top }, D2D1_GRADIENT_STOP { position: 1.0, color: bottom }],
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            )?;
+            let border = dc.CreateLinearGradientBrush(
+                &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { X: 0.0, Y: 0.0 }, endPoint: Vector2 { X: 0.0, Y: size.Y } },
+                None,
+                &stops,
+            )?;
             let half = 0.5 * s;
             dc.DrawRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
@@ -560,14 +593,28 @@ impl Popup {
         card.SetClip(&c.CreateGeometricClipWithGeometry(&geometry)?)?;
 
         // Blurred desktop behind the card, like the taskbar's own flyouts.
-        let backdrop = c.CreateSpriteVisual()?;
-        backdrop.SetSize(p.size)?;
-        backdrop.SetBrush(&c.CreateHostBackdropBrush()?)?;
-        card.Children()?.InsertAtTop(&backdrop)?;
+        if theme.transparent {
+            let backdrop = c.CreateSpriteVisual()?;
+            backdrop.SetSize(p.size)?;
+            backdrop.SetBrush(&c.CreateHostBackdropBrush()?)?;
+            card.Children()?.InsertAtTop(&backdrop)?;
+        }
         let tint = c.CreateSpriteVisual()?;
         tint.SetSize(p.size)?;
         tint.SetBrush(&c.CreateColorBrushWithColor(theme.tint())?)?;
         card.Children()?.InsertAtTop(&tint)?;
+        if theme.transparent {
+            let sheen = c.CreateLinearGradientBrush()?;
+            sheen.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
+            sheen.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
+            let stops = sheen.ColorStops()?;
+            stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, Color { A: theme.sheen(), R: 255, G: 255, B: 255 })?)?;
+            stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.55, Color { A: 0, R: 255, G: 255, B: 255 })?)?;
+            let light = c.CreateSpriteVisual()?;
+            light.SetSize(p.size)?;
+            light.SetBrush(&sheen)?;
+            card.Children()?.InsertAtTop(&light)?;
+        }
 
         let surface = self.graphics.CreateDrawingSurface(
             Size { Width: w, Height: h },

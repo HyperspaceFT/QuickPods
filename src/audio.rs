@@ -1,5 +1,5 @@
 //! Bluetooth headset discovery and fast connect / disconnect through the
-//! Windows audio stack.
+//! Windows audio stack, and the default microphone (gamemic.rs).
 //!
 //! Connecting sends the KSPROPSETID_BtAudio one-shot reconnect to every
 //! kernel-streaming filter that belongs to the headset. Measurements with the
@@ -12,7 +12,7 @@
 //!   ~12 s for hands-free, while triggering both had audio in 3-5 s.
 //! Disconnecting drops the ACL link, which works on every driver path.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
 use std::time::{Duration, Instant};
 
@@ -31,7 +31,7 @@ use windows::Win32::Devices::Properties::{
 use windows::Win32::Foundation::{CloseHandle, DEVPROPKEY, HANDLE, PROPERTYKEY};
 use windows::Win32::Media::Audio::{
     DEVICE_STATE_ACTIVE, DEVICE_STATE_NOTPRESENT, DEVICE_STATEMASK_ALL, IConnector,
-    IDeviceTopology, IMMDevice, IMMDeviceEnumerator, IMMEndpoint, MMDeviceEnumerator, eAll,
+    ERole, IDeviceTopology, IMMDevice, IMMDeviceEnumerator, IMMEndpoint, MMDeviceEnumerator, eAll,
     eCapture,
 };
 use windows::Win32::Media::KernelStreaming::{IKsControl, KSIDENTIFIER};
@@ -61,6 +61,59 @@ const PKEY_DEVICE_CONTAINER_ID: PROPERTYKEY = PROPERTYKEY {
     fmtid: GUID::from_u128(0x8c7ed206_3f8a_4827_b3ab_ae9e1faefc6c),
     pid: 2,
 };
+/// An endpoint's full name, "Microphone Array (Realtek(R) Audio)".
+const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
+    pid: 14,
+};
+/// The bus the endpoint's device is on; "ROOT" for virtual (software) devices.
+const PKEY_DEVICE_ENUMERATOR_NAME: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
+    pid: 24,
+};
+const PKEY_AUDIO_ENDPOINT_JACK_SUBTYPE: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x1da5d803_d492_4edd_8c23_e0c0ffee7f0e),
+    pid: 8,
+};
+/// KSNODETYPE_MICROPHONE_ARRAY: a laptop's built-in microphones.
+const MICROPHONE_ARRAY: &str = "{DFF21BE5-F70F-11D0-B917-00A0C9223196}";
+
+/// Windows' own interface for choosing the default device (what the Sound
+/// settings use). It is not documented; the vtable order is the one other
+/// tools have relied on since Windows 7. Only SetDefaultEndpoint is called,
+/// so the other methods are placeholders that only hold their slots.
+#[allow(non_snake_case)] // the method names are Windows' own
+mod policy_config {
+    use windows::Win32::Media::Audio::ERole;
+    use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+    use windows::core::{GUID, HRESULT, HSTRING, IUnknown, IUnknown_Vtbl, PCWSTR, interface};
+
+    #[interface("f8679f50-850a-41cf-9c72-430f290290c8")]
+    unsafe trait IPolicyConfig: IUnknown {
+        fn GetMixFormat(&self) -> HRESULT;
+        fn GetDeviceFormat(&self) -> HRESULT;
+        fn ResetDeviceFormat(&self) -> HRESULT;
+        fn SetDeviceFormat(&self) -> HRESULT;
+        fn GetProcessingPeriod(&self) -> HRESULT;
+        fn SetProcessingPeriod(&self) -> HRESULT;
+        fn GetShareMode(&self) -> HRESULT;
+        fn SetShareMode(&self) -> HRESULT;
+        fn GetPropertyValue(&self) -> HRESULT;
+        fn SetPropertyValue(&self) -> HRESULT;
+        fn SetDefaultEndpoint(&self, device_id: PCWSTR, role: ERole) -> HRESULT;
+        fn SetEndpointVisibility(&self) -> HRESULT;
+    }
+    const CLSID_POLICY_CONFIG_CLIENT: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+
+    /// Makes `id` the default endpoint for `role`, as the Sound settings do.
+    pub fn set_default_endpoint(id: &str, role: ERole) -> windows::core::Result<()> {
+        unsafe {
+            let policy: IPolicyConfig = CoCreateInstance(&CLSID_POLICY_CONFIG_CLIENT, None, CLSCTX_ALL)?;
+            let id = HSTRING::from(id);
+            policy.SetDefaultEndpoint(PCWSTR(id.as_ptr()), role).ok()
+        }
+    }
+}
 
 /// KSPROPERTY as the driver expects it (KSIDENTIFIER is a union in the bindings).
 #[repr(C)]
@@ -106,6 +159,18 @@ pub struct Status {
     pub link: Option<bool>,
     pub stereo: bool,
     pub hands_free: bool,
+}
+
+/// An active microphone.
+#[derive(Clone, Debug)]
+pub struct Microphone {
+    pub id: String,
+    pub name: String,
+    /// Belongs to a paired Bluetooth device: a headset's hands-free microphone.
+    pub bluetooth: bool,
+    /// How good a stand-in it is for a headset's microphone: built-in
+    /// microphone arrays first, virtual (software) devices last.
+    pub rank: u8,
 }
 
 #[derive(Debug)]
@@ -349,6 +414,52 @@ impl AudioStack {
             }
         }
         Ok(ids)
+    }
+
+    /// Every active microphone, in Windows' order.
+    pub fn microphones(&mut self) -> windows::core::Result<Vec<Microphone>> {
+        let bluetooth: HashSet<String> =
+            self.discover()?.into_iter().flat_map(|h| h.filters).flat_map(|f| f.endpoints).collect();
+        let mut mics = Vec::new();
+        unsafe {
+            let collection = self.enumerator.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)?;
+            for i in 0..collection.GetCount()? {
+                let endpoint = collection.Item(i)?;
+                let id = take_pwstr(endpoint.GetId()?);
+                let store = endpoint.OpenPropertyStore(STGM_READ).ok();
+                let get = |key: &PROPERTYKEY| store.as_ref().and_then(|s| prop_string(s, key));
+                let virtual_device = get(&PKEY_DEVICE_ENUMERATOR_NAME).is_some_and(|e| e.eq_ignore_ascii_case("ROOT"));
+                let array = get(&PKEY_AUDIO_ENDPOINT_JACK_SUBTYPE).is_some_and(|j| j.eq_ignore_ascii_case(MICROPHONE_ARRAY));
+                mics.push(Microphone {
+                    name: get(&PKEY_DEVICE_FRIENDLY_NAME).unwrap_or_else(|| id.clone()),
+                    bluetooth: bluetooth.contains(&id),
+                    rank: 2 * !virtual_device as u8 + array as u8,
+                    id,
+                });
+            }
+        }
+        Ok(mics)
+    }
+
+    /// Whether the endpoint is there and working now.
+    pub fn is_active(&self, id: &str) -> bool {
+        unsafe { self.enumerator.GetDevice(&HSTRING::from(id)).and_then(|d| d.GetState()) }.is_ok_and(|s| s == DEVICE_STATE_ACTIVE)
+    }
+
+    /// An endpoint's name for the log, or its id when it has none.
+    pub fn endpoint_name(&self, id: &str) -> String {
+        let store = unsafe { self.enumerator.GetDevice(&HSTRING::from(id)).and_then(|d| d.OpenPropertyStore(STGM_READ)) };
+        store.ok().and_then(|s| prop_string(&s, &PKEY_DEVICE_FRIENDLY_NAME)).unwrap_or_else(|| id.to_string())
+    }
+
+    /// The default microphone for `role`.
+    pub fn default_microphone(&self, role: ERole) -> Option<String> {
+        unsafe { self.enumerator.GetDefaultAudioEndpoint(eCapture, role).and_then(|d| d.GetId()) }.ok().map(take_pwstr)
+    }
+
+    /// Makes `id` the default microphone for `role`, as the Sound settings do.
+    pub fn set_default_microphone(&self, id: &str, role: ERole) -> windows::core::Result<()> {
+        policy_config::set_default_endpoint(id, role)
     }
 
     /// Whether any endpoint of the filter still exists (used by diagnostics).

@@ -11,6 +11,7 @@ use windows::Win32::System::Registry::{
 };
 use windows::core::{HSTRING, w};
 
+use crate::gamemic;
 use crate::hotkey::Hotkey;
 
 const RUN_KEY: windows::core::PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
@@ -51,11 +52,29 @@ pub struct Settings {
     pub language: Language,
     /// Global shortcut that connects / disconnects; None turns it off.
     pub hotkey: Option<Hotkey>,
+    /// Move the default microphone off a Bluetooth headset while one of
+    /// `game_apps` runs (gamemic.rs).
+    pub game_mic: bool,
+    /// Program names ("cs2.exe").
+    pub game_apps: Vec<String>,
+    /// Endpoint id of the microphone to use; None picks the built-in one.
+    pub game_mic_device: Option<String>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { device: None, auto_connect: false, auto_pause: false, low_battery: true, system_notify: false, language: Language::System, hotkey: Some(Hotkey::DEFAULT) }
+        Settings {
+            device: None,
+            auto_connect: false,
+            auto_pause: false,
+            low_battery: true,
+            system_notify: false,
+            language: Language::System,
+            hotkey: Some(Hotkey::DEFAULT),
+            game_mic: false,
+            game_apps: gamemic::DEFAULT_APPS.iter().map(|s| s.to_string()).collect(),
+            game_mic_device: None,
+        }
     }
 }
 
@@ -75,6 +94,10 @@ impl Settings {
                 "auto_pause" => s.auto_pause = value.trim() == "1",
                 "low_battery" => s.low_battery = value.trim() == "1",
                 "system_notify" => s.system_notify = value.trim() == "1",
+                "game_mic" => s.game_mic = value.trim() == "1",
+                // Present but empty is an empty list, not the default one.
+                "game_apps" => s.game_apps = gamemic::parse_apps(value),
+                "game_mic_device" => s.game_mic_device = Some(value.trim().to_string()).filter(|v| !v.is_empty()),
                 // Empty turns the shortcut off; something unreadable keeps the default.
                 "hotkey" if value.trim().is_empty() => s.hotkey = None,
                 "hotkey" => s.hotkey = Hotkey::parse(value).or(s.hotkey),
@@ -112,6 +135,9 @@ impl Settings {
         text.push_str(&format!("language={language}\n"));
         let hotkey = self.hotkey.map(|k| k.to_string()).unwrap_or_default();
         text.push_str(&format!("hotkey={hotkey}\n"));
+        text.push_str(&format!("game_mic={}\n", self.game_mic as u8));
+        text.push_str(&format!("game_apps={}\n", self.game_apps.join(";")));
+        text.push_str(&format!("game_mic_device={}\n", self.game_mic_device.as_deref().unwrap_or("")));
         let _ = std::fs::write(p, text);
     }
 }

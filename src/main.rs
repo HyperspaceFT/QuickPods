@@ -5,6 +5,7 @@ mod audio;
 mod autopause;
 mod ble;
 mod darkmenu;
+mod gamemic;
 mod hotkey;
 mod log;
 mod media;
