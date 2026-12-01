@@ -46,6 +46,7 @@ pub const SET_GAME_MIC: usize = 109;
 /// Text settings: LPARAM is 0 and the text waits in TEXTS (take_text).
 pub const SET_GAME_APPS: usize = 110;
 pub const SET_GAME_MIC_DEVICE: usize = 111;
+pub const SET_START_MENU: usize = 112;
 
 /// Text values on their way to the tray window: a posted message carries only
 /// a number, and a pointer in it would trust whoever posts the message.
@@ -88,6 +89,7 @@ pub struct Values {
     pub low_battery: bool,
     pub system_notify: bool,
     pub autostart: bool,
+    pub start_menu: bool,
     pub language: Language,
     pub hotkey: Option<Hotkey>,
     pub game_mic: bool,
@@ -103,6 +105,8 @@ pub struct Values {
 enum Item {
     Header(&'static str, &'static str),
     Check(usize, &'static str, &'static str),
+    /// Two short checkboxes side by side.
+    CheckPair(usize, &'static str, &'static str, usize, &'static str, &'static str),
     /// Grey explanation under the checkbox above it.
     Note(&'static str, &'static str),
     Language,
@@ -145,7 +149,7 @@ const ITEMS: &[Item] = &[
         "Connects or disconnects from any app. Click the box and press a new combination to change it; Backspace turns it off.",
     ),
     Item::Header("通用", "General"),
-    Item::Check(SET_AUTOSTART, "开机启动", "Start with Windows"),
+    Item::CheckPair(SET_AUTOSTART, "开机启动", "Start with Windows", SET_START_MENU, "在开始菜单中显示", "Show in the Start menu"),
     Item::Language,
     Item::Footer,
 ];
@@ -305,6 +309,10 @@ pub fn open(tray: HWND, values: Values) {
                 Item::Header(..) => (child(w!("STATIC"), SS_NOPREFIX, 0), None),
                 Item::Note(..) => (child(w!("STATIC"), SS_NOPREFIX, ID_NOTE), None),
                 Item::Check(id, ..) => (child(w!("BUTTON"), BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0, id), None),
+                Item::CheckPair(a, _, _, b, _, _) => (
+                    child(w!("BUTTON"), BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0, a),
+                    Some(child(w!("BUTTON"), BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0, b)),
+                ),
                 Item::Language => (
                     child(w!("STATIC"), SS_NOPREFIX, 0),
                     Some(child(w!("COMBOBOX"), CBS_DROPDOWNLIST as u32 | WS_VSCROLL.0 | WS_TABSTOP.0, SET_LANGUAGE)),
@@ -331,16 +339,25 @@ pub fn open(tray: HWND, values: Values) {
                     Some(child(w!("BUTTON"), BS_PUSHBUTTON as u32 | WS_TABSTOP.0, ID_LOG_FOLDER)),
                 ),
             };
-            if let Item::Check(id, ..) = item {
-                let on = match id {
-                    SET_AUTO_CONNECT => values.auto_connect,
-                    SET_AUTO_PAUSE => values.auto_pause,
-                    SET_LOW_BATTERY => values.low_battery,
-                    SET_SYSTEM_NOTIFY => values.system_notify,
-                    SET_GAME_MIC => values.game_mic,
-                    _ => values.autostart,
-                };
-                SendMessageW(first, BM_SETCHECK, Some(WPARAM(on as usize)), None);
+            let on = |id: usize| match id {
+                SET_AUTO_CONNECT => values.auto_connect,
+                SET_AUTO_PAUSE => values.auto_pause,
+                SET_LOW_BATTERY => values.low_battery,
+                SET_SYSTEM_NOTIFY => values.system_notify,
+                SET_GAME_MIC => values.game_mic,
+                SET_START_MENU => values.start_menu,
+                _ => values.autostart,
+            };
+            let check = |button: HWND, id: usize| {
+                SendMessageW(button, BM_SETCHECK, Some(WPARAM(on(id) as usize)), None);
+            };
+            match (item, second) {
+                (Item::Check(id, ..), _) => check(first, id),
+                (Item::CheckPair(a, _, _, b, _, _), Some(other)) => {
+                    check(first, a);
+                    check(other, b);
+                }
+                _ => {}
             }
             if let (Item::Hotkey, Some(control)) = (item, second) {
                 let _ = SetWindowSubclass(control, Some(hotkey_proc), 1, 0);
@@ -394,7 +411,9 @@ impl Window {
             let _ = SetWindowTextW(self.hwnd, &HSTRING::from(self.t("QuickPods 设置", "QuickPods Settings")));
             for &(item, first, second) in &self.controls {
                 let text = match item {
-                    Item::Header(zh, en) | Item::Check(_, zh, en) | Item::Note(zh, en) => self.t(zh, en).to_string(),
+                    Item::Header(zh, en) | Item::Check(_, zh, en) | Item::CheckPair(_, zh, en, ..) | Item::Note(zh, en) => {
+                        self.t(zh, en).to_string()
+                    }
                     Item::Language => self.t("语言", "Language").to_string(),
                     Item::Hotkey => self.t("连接 / 断开", "Connect / disconnect").to_string(),
                     Item::GameApps => self.t("程序", "Programs").to_string(),
@@ -433,6 +452,9 @@ impl Window {
                         }
                         SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(index)), None);
                     }
+                    (Item::CheckPair(_, _, _, _, zh, en), Some(other)) => {
+                        let _ = SetWindowTextW(other, &HSTRING::from(self.t(zh, en)));
+                    }
                     (Item::Footer, Some(button)) => {
                         let _ = SetWindowTextW(button, &HSTRING::from(self.t("打开日志文件夹", "Open log folder")));
                     }
@@ -458,6 +480,10 @@ impl Window {
                 match (item, second) {
                     (Item::Check(..), _) => {
                         let _ = SetWindowTheme(first, button, PCWSTR::null());
+                    }
+                    (Item::CheckPair(..), Some(other)) => {
+                        let _ = SetWindowTheme(first, button, PCWSTR::null());
+                        let _ = SetWindowTheme(other, button, PCWSTR::null());
                     }
                     (Item::Footer, Some(push)) => {
                         let _ = SetWindowTheme(push, button, PCWSTR::null());
@@ -541,6 +567,13 @@ impl Window {
                     }
                     Item::Check(..) => {
                         place(first, margin, y, inner, px(22), self.font);
+                        y += px(24);
+                    }
+                    Item::CheckPair(..) => {
+                        place(first, margin, y, inner / 2, px(22), self.font);
+                        if let Some(other) = second {
+                            place(other, margin + inner / 2, y, inner - inner / 2, px(22), self.font);
+                        }
                         y += px(24);
                     }
                     Item::Note(..) => {
@@ -642,10 +675,16 @@ impl Window {
                     self.apply_texts();
                     send_text(self.tray, SET_GAME_MIC_DEVICE, chosen.unwrap_or_default());
                 }
-                SET_AUTO_CONNECT | SET_AUTO_PAUSE | SET_LOW_BATTERY | SET_SYSTEM_NOTIFY | SET_GAME_MIC | SET_AUTOSTART if code == BN_CLICKED => {
-                    let Some(&(_, button, _)) = self.controls.iter().find(|(item, ..)| matches!(item, Item::Check(i, ..) if *i == id)) else {
-                        return;
-                    };
+                SET_AUTO_CONNECT | SET_AUTO_PAUSE | SET_LOW_BATTERY | SET_SYSTEM_NOTIFY | SET_GAME_MIC | SET_AUTOSTART | SET_START_MENU
+                    if code == BN_CLICKED =>
+                {
+                    let button = self.controls.iter().find_map(|&(item, first, second)| match item {
+                        Item::Check(i, ..) if i == id => Some(first),
+                        Item::CheckPair(a, ..) if a == id => Some(first),
+                        Item::CheckPair(_, _, _, b, ..) if b == id => second,
+                        _ => None,
+                    });
+                    let Some(button) = button else { return };
                     let on = SendMessageW(button, BM_GETCHECK, None, None).0 == 1;
                     let _ = PostMessageW(Some(self.tray), WM_SETTING, WPARAM(id), LPARAM(on as isize));
                 }

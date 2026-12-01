@@ -1,21 +1,12 @@
-//! Settings in %APPDATA%\QuickPods\settings.ini and the "start with Windows"
-//! entry under HKCU\...\Run.
+//! Settings in %APPDATA%\QuickPods\settings.ini. "Start with Windows" is not
+//! one of them: it is whether the logon task exists (autostart.rs).
 
 use std::path::PathBuf;
 
-use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
-use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ, RRF_RT_REG_SZ, RegCloseKey, RegDeleteValueW,
-    RegGetValueW, RegOpenKeyExW, RegSetValueExW,
-};
-use windows::core::{HSTRING, w};
 
 use crate::gamemic;
 use crate::hotkey::Hotkey;
-
-const RUN_KEY: windows::core::PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-const RUN_VALUE: windows::core::PCWSTR = w!("QuickPods");
 
 /// Language of the tray menu, notifications and settings window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +50,8 @@ pub struct Settings {
     pub game_apps: Vec<String>,
     /// Endpoint id of the microphone to use; None picks the built-in one.
     pub game_mic_device: Option<String>,
+    /// A shortcut in the Start menu, so that Start's search finds QuickPods.
+    pub start_menu: bool,
 }
 
 impl Default for Settings {
@@ -74,6 +67,7 @@ impl Default for Settings {
             game_mic: false,
             game_apps: gamemic::DEFAULT_APPS.iter().map(|s| s.to_string()).collect(),
             game_mic_device: None,
+            start_menu: true,
         }
     }
 }
@@ -95,6 +89,7 @@ impl Settings {
                 "low_battery" => s.low_battery = value.trim() == "1",
                 "system_notify" => s.system_notify = value.trim() == "1",
                 "game_mic" => s.game_mic = value.trim() == "1",
+                "start_menu" => s.start_menu = value.trim() == "1",
                 // Present but empty is an empty list, not the default one.
                 "game_apps" => s.game_apps = gamemic::parse_apps(value),
                 "game_mic_device" => s.game_mic_device = Some(value.trim().to_string()).filter(|v| !v.is_empty()),
@@ -136,44 +131,9 @@ impl Settings {
         let hotkey = self.hotkey.map(|k| k.to_string()).unwrap_or_default();
         text.push_str(&format!("hotkey={hotkey}\n"));
         text.push_str(&format!("game_mic={}\n", self.game_mic as u8));
+        text.push_str(&format!("start_menu={}\n", self.start_menu as u8));
         text.push_str(&format!("game_apps={}\n", self.game_apps.join(";")));
         text.push_str(&format!("game_mic_device={}\n", self.game_mic_device.as_deref().unwrap_or("")));
         let _ = std::fs::write(p, text);
-    }
-}
-
-fn open_run_key(access: windows::Win32::System::Registry::REG_SAM_FLAGS) -> Option<HKEY> {
-    let mut key = HKEY::default();
-    (unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, None, access, &mut key) } == ERROR_SUCCESS).then_some(key)
-}
-
-pub fn autostart_enabled() -> bool {
-    let mut size = 0u32;
-    let found = unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE, RRF_RT_REG_SZ, None, None, Some(&mut size)) };
-    found == ERROR_SUCCESS
-}
-
-/// Points an existing "start with Windows" entry at this copy of the exe, so
-/// that moving the exe (into Program Files, say) does not leave Windows
-/// starting the old copy.
-pub fn refresh_autostart() {
-    if autostart_enabled() {
-        set_autostart(true);
-    }
-}
-
-pub fn set_autostart(enable: bool) {
-    let Some(key) = open_run_key(KEY_SET_VALUE | KEY_READ) else { return };
-    unsafe {
-        if enable {
-            if let Ok(exe) = std::env::current_exe() {
-                let command = HSTRING::from(format!("\"{}\"", exe.display()));
-                let bytes = std::slice::from_raw_parts(command.as_ptr() as *const u8, (command.len() + 1) * 2);
-                let _ = RegSetValueExW(key, RUN_VALUE, None, REG_SZ, Some(bytes));
-            }
-        } else {
-            let _ = RegDeleteValueW(key, RUN_VALUE);
-        }
-        let _ = RegCloseKey(key);
     }
 }

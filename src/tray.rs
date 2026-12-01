@@ -21,6 +21,7 @@ use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::audio::{AudioStack, ConnectError, Headset, Status};
 use crate::autopause::AutoPause;
+use crate::autostart;
 use crate::ble::{self, Battery, PodsAdvertisement, Senders, Wear};
 use crate::darkmenu;
 use crate::gamemic::{self, GameMic};
@@ -28,10 +29,10 @@ use crate::hotkey::{self, Hotkey};
 use crate::log::log;
 use crate::media;
 use crate::popup::{self, Content, Glyph, Ring};
-use crate::settings::{self, Language, Settings};
+use crate::settings::{Language, Settings};
 use crate::settings_window::{
     self, SET_AUTO_CONNECT, SET_AUTO_PAUSE, SET_AUTOSTART, SET_GAME_APPS, SET_GAME_MIC, SET_GAME_MIC_DEVICE, SET_HOTKEY,
-    SET_LANGUAGE, SET_LOW_BATTERY, SET_SYSTEM_NOTIFY, WM_SETTING,
+    SET_LANGUAGE, SET_LOW_BATTERY, SET_START_MENU, SET_SYSTEM_NOTIFY, WM_SETTING,
 };
 
 const WM_TRAY: u32 = WM_APP + 1;
@@ -245,7 +246,8 @@ pub fn run() -> windows::core::Result<()> {
             icon_off: load_icon(instance.into(), 2),
             _watcher: None,
         };
-        settings::refresh_autostart();
+        autostart::refresh();
+        autostart::set_start_menu(app.settings.start_menu);
         app.zh = app.settings.language.is_chinese();
         app.rediscover();
         app._watcher = ble::start(|ad| {
@@ -751,7 +753,11 @@ impl App {
                 }
                 None => return,
             },
-            SET_AUTOSTART => return settings::set_autostart(on),
+            SET_AUTOSTART => return autostart::set_enabled(on),
+            SET_START_MENU => {
+                self.settings.start_menu = on;
+                autostart::set_start_menu(on);
+            }
             SET_HOTKEY => {
                 self.settings.hotkey = Hotkey::from_control(value as u16);
                 self.apply_hotkey();
@@ -778,7 +784,8 @@ impl App {
                     auto_pause: self.settings.auto_pause,
                     low_battery: self.settings.low_battery,
                     system_notify: self.settings.system_notify,
-                    autostart: settings::autostart_enabled(),
+                    autostart: autostart::enabled(),
+                    start_menu: self.settings.start_menu,
                     language: self.settings.language,
                     hotkey: self.settings.hotkey,
                     game_mic: self.settings.game_mic,

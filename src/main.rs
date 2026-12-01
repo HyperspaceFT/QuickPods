@@ -3,6 +3,7 @@
 
 mod audio;
 mod autopause;
+mod autostart;
 mod ble;
 mod darkmenu;
 mod gamemic;
