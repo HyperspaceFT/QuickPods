@@ -106,18 +106,18 @@ fn worker() -> &'static Sender<Job> {
                     }
                     (Some(a), Job::Connect(h)) => match a.connect(&h, CONNECT_TIMEOUT) {
                         Ok(took) => OpResult::Connected(took),
-                        Err(e) => OpResult::ConnectFailed(describe(&e)),
+                        Err(e) => OpResult::ConnectFailed(Some(e)),
                     },
                     (Some(a), Job::Disconnect(h)) => match a.disconnect(&h) {
                         Ok(()) => OpResult::Disconnected,
                         Err(e) => OpResult::DisconnectFailed(e.message().to_string()),
                     },
                     (None, Job::Warm) => continue,
-                    (None, _) => OpResult::ConnectFailed("Windows audio is not available.".into()),
+                    (None, _) => OpResult::ConnectFailed(None),
                 };
                 log(match &result {
                     OpResult::Connected(took) => format!("connected in {} ms", took.as_millis()),
-                    OpResult::ConnectFailed(why) => format!("connect failed: {why}"),
+                    OpResult::ConnectFailed(why) => format!("connect failed: {}", describe(why.as_ref(), false)),
                     OpResult::Disconnected => "disconnected".to_string(),
                     OpResult::DisconnectFailed(why) => format!("disconnect failed: {why}"),
                 });
@@ -133,7 +133,9 @@ fn worker() -> &'static Sender<Job> {
 
 enum OpResult {
     Connected(Duration),
-    ConnectFailed(String),
+    /// None: Windows audio is not available. Described in the tray's
+    /// language once it reaches the tray.
+    ConnectFailed(Option<ConnectError>),
     Disconnected,
     DisconnectFailed(String),
 }
@@ -164,6 +166,10 @@ struct App {
     /// Which buds report charging (in the case), and since when.
     charging_since: Option<((bool, bool), Instant)>,
     busy: bool,
+    /// The running connect was started by auto-connect, not by the user: if it
+    /// fails, that is only logged (the AirPods may be in a phone's use or back
+    /// in the case, and nobody asked for them here).
+    automatic: bool,
     /// The shortcut is registered (it can be off, or taken by another program).
     hotkey_ok: bool,
     icon_on: HICON,
@@ -241,6 +247,7 @@ pub fn run() -> windows::core::Result<()> {
             senders: Senders::default(),
             charging_since: None,
             busy: false,
+            automatic: false,
             hotkey_ok: false,
             icon_on: load_icon(instance.into(), 1),
             icon_off: load_icon(instance.into(), 2),
@@ -448,29 +455,46 @@ impl App {
         self.battery.filter(|(_, seen)| seen.elapsed() <= CARD_BATTERY_AGE).map(|(b, _)| b)
     }
 
+    /// The tray icon, menu and shortcut: connects or disconnects.
     fn toggle(&mut self) {
+        self.start(false);
+    }
+
+    /// Auto-connect: only ever connects, and says nothing when that fails.
+    fn auto_connect(&mut self) {
+        self.start(true);
+    }
+
+    fn start(&mut self, automatic: bool) {
         if self.busy {
             return;
         }
         self.rediscover();
         let Some(headset) = self.selected().cloned() else {
-            let (title, text) = (self.t("未找到耳机", "No headset found"), self.t("请先在 Windows 蓝牙设置里配对 AirPods。", "Pair your AirPods in Windows Bluetooth settings first."));
-            self.balloon(title, text);
+            if !automatic {
+                let (title, text) = (self.t("未找到耳机", "No headset found"), self.t("请先在 Windows 蓝牙设置里配对 AirPods。", "Pair your AirPods in Windows Bluetooth settings first."));
+                self.balloon(title, text);
+            }
             return;
         };
         let job = if self.audio.status(&headset).map(|s| s.stereo).unwrap_or(false) {
+            if automatic {
+                return;
+            }
             Job::Disconnect(headset)
         } else {
             Job::Connect(headset)
         };
         if worker().send(job).is_ok() {
             self.busy = true;
+            self.automatic = automatic;
             self.update_tip();
         }
     }
 
     fn on_op_done(&mut self) {
         self.busy = false;
+        let automatic = std::mem::take(&mut self.automatic);
         let result = OP_RESULT.lock().ok().and_then(|mut r| r.take());
         let name = self.selected().map(|h| h.name.clone()).unwrap_or_default();
         match result {
@@ -485,9 +509,10 @@ impl App {
                 let card = Content { title: name.clone(), subtitle, rings };
                 self.notify(&card, "QuickPods", &text);
             }
+            Some(OpResult::ConnectFailed(_)) if automatic => log("automatic connect failed; not shown"),
             Some(OpResult::ConnectFailed(why)) => {
                 let title = self.t("连接失败", "Could not connect");
-                self.balloon(title, &why);
+                self.balloon(title, &describe(why.as_ref(), self.zh));
             }
             Some(OpResult::DisconnectFailed(why)) => {
                 let title = self.t("断开失败", "Could not disconnect");
@@ -564,7 +589,7 @@ impl App {
             ));
         }
         if appeared && self.settings.auto_connect && !self.busy && !self.status.stereo {
-            self.toggle();
+            self.auto_connect();
         }
     }
 
@@ -937,11 +962,18 @@ fn rings(b: &Battery, settled: bool) -> Vec<Ring> {
     }
 }
 
-fn describe(e: &ConnectError) -> String {
-    match e {
-        ConnectError::NotSupported => "The Bluetooth audio driver did not accept the connect request.".into(),
-        ConnectError::Timeout => "No audio within 40 s. Are the AirPods out of the case and nearby?".into(),
-        ConnectError::Windows(e) => e.message().to_string(),
+/// Why a connect failed; None is Windows audio not being available.
+fn describe(e: Option<&ConnectError>, zh: bool) -> String {
+    let secs = CONNECT_TIMEOUT.as_secs();
+    match (e, zh) {
+        (None, true) => "Windows 音频不可用。".into(),
+        (None, false) => "Windows audio is not available.".into(),
+        (Some(ConnectError::NotSupported), true) => "蓝牙音频驱动没有接受连接请求。".into(),
+        (Some(ConnectError::NotSupported), false) => "The Bluetooth audio driver did not accept the connect request.".into(),
+        (Some(ConnectError::Timeout), true) => format!("{secs} 秒内没有声音。AirPods 是否已从充电盒中取出，并且就在附近？"),
+        (Some(ConnectError::Timeout), false) => format!("No audio within {secs} s. Are the AirPods out of the case and nearby?"),
+        // Windows' own message, already in the display language.
+        (Some(ConnectError::Windows(e)), _) => e.message().to_string(),
     }
 }
 
