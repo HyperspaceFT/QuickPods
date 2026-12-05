@@ -123,8 +123,8 @@ const ITEMS: &[Item] = &[
     Item::Header("连接", "Connection"),
     Item::Check(SET_AUTO_CONNECT, "打开充电盒时自动连接", "Connect when the case opens"),
     Item::Note(
-        "AirPods 离开 15 秒后再次出现时自动连接。正在给手机用的 AirPods 也会被连过来。",
-        "Connects when the AirPods show up after 15 s away. This also takes them from a phone that is using them.",
+        "AirPods 离开 15 秒后再次出现时自动连接，正在给手机用的也会被连过来。手动断开后，要等它们离开一分钟再回来。",
+        "Connects when the AirPods show up after 15 s away, even from a phone. After you disconnect, waits until they were away a minute.",
     ),
     Item::Header("播放", "Playback"),
     Item::Check(SET_AUTO_PAUSE, "摘下耳机时暂停播放（实验性）", "Pause when an AirPod is removed (experimental)"),

@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use windows::Devices::Bluetooth::Advertisement::{
     BluetoothLEAdvertisementReceivedEventArgs, BluetoothLEAdvertisementWatcher,
-    BluetoothLEScanningMode,
+    BluetoothLEAdvertisementWatcherStatus, BluetoothLEScanningMode,
 };
 use windows::Foundation::TypedEventHandler;
 use windows::Storage::Streams::DataReader;
@@ -176,6 +176,20 @@ fn same_battery(a: &Battery, b: &Battery) -> bool {
 /// Starts watching; `on_ad` runs on a thread-pool thread for every AirPods
 /// advertisement. Dropping the returned watcher stops it.
 pub struct Watcher(BluetoothLEAdvertisementWatcher);
+
+impl Watcher {
+    /// Windows can stop a watcher by itself (status Aborted, e.g. when the
+    /// radio goes away), and it then hears nothing until started anew. Seen
+    /// 2026-12: a copy started at sign-in heard nothing for hours, while a
+    /// fresh watcher picked the AirPods up within a second. Just after Start
+    /// the status is still Created (Started some 250 ms later), which is not
+    /// stopped.
+    pub fn stopped(&self) -> bool {
+        self.0.Status().is_ok_and(|s| {
+            s == BluetoothLEAdvertisementWatcherStatus::Stopped || s == BluetoothLEAdvertisementWatcherStatus::Aborted
+        })
+    }
+}
 
 impl Drop for Watcher {
     fn drop(&mut self) {

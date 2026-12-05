@@ -48,6 +48,14 @@ const STATUS_INTERVAL_MS: u32 = 3000;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(40);
 /// AirPods count as newly taken out / case opened after this long unseen.
 const ABSENCE: Duration = Duration::from_secs(15);
+/// After the user disconnects, auto-connect waits until the AirPods have been
+/// unseen this long (taken away, or put in the case). Worn, in range and not
+/// connected, their broadcasts at MIN_RSSI_CONNECTED came at most 6.8 s apart
+/// (measured 2026-12, 106 in 3 min), so a gap this long is not a few lost
+/// broadcasts.
+const HOLD_ABSENCE: Duration = Duration::from_secs(60);
+/// A BLE watcher that stops sooner than this after starting is failing.
+const WATCHER_STABLE: Duration = Duration::from_secs(30);
 /// Ignore advertisements weaker than this (someone else's AirPods nearby).
 const MIN_RSSI: i16 = -70;
 /// While connected, buds in the ears read about -70 to -76 (the head is in the
@@ -174,7 +182,17 @@ struct App {
     hotkey_ok: bool,
     icon_on: HICON,
     icon_off: HICON,
-    _watcher: Option<ble::Watcher>,
+    /// The BLE watcher and when it was started.
+    watcher: Option<(ble::Watcher, Instant)>,
+    /// Starting the watcher fails, or it keeps stopping (logged once).
+    watcher_failed: bool,
+    /// Last broadcast of ours at MIN_RSSI_CONNECTED, also while disconnected
+    /// (`last_ad` follows MIN_RSSI then): what the hold measures "away" by.
+    last_heard: Option<Instant>,
+    /// The user disconnected by hand: auto-connect waits until the AirPods
+    /// have been away for HOLD_ABSENCE (`last_heard`), or the user connects,
+    /// picks another headset, or QuickPods starts again.
+    held: bool,
 }
 
 /// Loads an icon embedded by build.rs (assets/quickpods.rc) at tray size.
@@ -251,19 +269,16 @@ pub fn run() -> windows::core::Result<()> {
             hotkey_ok: false,
             icon_on: load_icon(instance.into(), 1),
             icon_off: load_icon(instance.into(), 2),
-            _watcher: None,
+            watcher: None,
+            watcher_failed: false,
+            last_heard: None,
+            held: false,
         };
         autostart::refresh();
         autostart::set_start_menu(app.settings.start_menu);
         app.zh = app.settings.language.is_chinese();
         app.rediscover();
-        app._watcher = ble::start(|ad| {
-            if let Ok(mut ads) = ADS.lock() {
-                ads.push(ad);
-            }
-            post(WM_BLE);
-        })
-        .ok();
+        app.check_watcher();
         app.add_icon();
         app.apply_hotkey();
         app.refresh_status();
@@ -374,6 +389,7 @@ impl App {
                 _ => {}
             },
             WM_TIMER => {
+                self.check_watcher();
                 self.refresh_status();
                 self.update_game_mic();
             }
@@ -398,6 +414,58 @@ impl App {
             .find(|h| Some(h.address) == wanted)
             .or_else(|| self.headsets.iter().find(|h| h.is_apple()))
             .or(self.headsets.first())
+    }
+
+    /// Starts listening for broadcasts, and starts again when Windows has
+    /// stopped the watcher (ble::Watcher::stopped) or it could not start (no
+    /// radio yet). Logs only changes, not every retry: a watcher that stops
+    /// again within WATCHER_STABLE counts as failing, like one that does not
+    /// start, until one keeps running that long.
+    fn check_watcher(&mut self) {
+        if let Some((w, since)) = &self.watcher
+            && !w.stopped()
+        {
+            if self.watcher_failed && since.elapsed() >= WATCHER_STABLE {
+                self.watcher_failed = false;
+                log("BLE watcher running again");
+            }
+            return;
+        }
+        if let Some((_, since)) = self.watcher.take() {
+            if since.elapsed() >= WATCHER_STABLE {
+                log("BLE watcher stopped; starting it again");
+            } else if !self.watcher_failed {
+                self.watcher_failed = true;
+                log("BLE watcher keeps stopping; retrying");
+            }
+        }
+        let started = ble::start(|ad| {
+            if let Ok(mut ads) = ADS.lock() {
+                ads.push(ad);
+            }
+            post(WM_BLE);
+        });
+        match started {
+            Ok(w) => {
+                // Not hearing the AirPods while deaf is not their being away:
+                // the next broadcast is not the case being opened, and does
+                // not end a hold. (At the first start there is nothing yet.)
+                let now = Instant::now();
+                if self.last_ad.is_some() {
+                    self.last_ad = Some(now);
+                }
+                if self.last_heard.is_some() {
+                    self.last_heard = Some(now);
+                }
+                self.watcher = Some((w, now));
+            }
+            Err(e) => {
+                if !self.watcher_failed {
+                    log(format!("BLE watcher did not start ({}); retrying", e.message()));
+                }
+                self.watcher_failed = true;
+            }
+        }
     }
 
     fn rediscover(&mut self) {
@@ -485,7 +553,13 @@ impl App {
         } else {
             Job::Connect(headset)
         };
+        // Connecting by hand ends a hold; disconnecting by hand starts one
+        // once it has worked (on_op_done).
+        let manual_connect = matches!(job, Job::Connect(_)) && !automatic;
         if worker().send(job).is_ok() {
+            if manual_connect {
+                self.held = false;
+            }
             self.busy = true;
             self.automatic = automatic;
             self.update_tip();
@@ -518,7 +592,13 @@ impl App {
                 let title = self.t("断开失败", "Could not disconnect");
                 self.balloon(title, &why);
             }
-            Some(OpResult::Disconnected) | None => {}
+            // Only a disconnect the user asked for comes here (auto-connect
+            // never disconnects): keep auto-connect from taking them back.
+            Some(OpResult::Disconnected) => {
+                self.held = true;
+                log("auto-connect held until the AirPods are away or you connect");
+            }
+            None => {}
         }
         self.refresh_status();
     }
@@ -549,6 +629,16 @@ impl App {
         for ad in ads.into_iter().filter(|a| a.model == pid) {
             // Other people's AirPods of the same model are ignored.
             let ours = self.senders.accept(&ad);
+            // The hold counts any broadcast of ours at the looser limit: worn
+            // buds that were just disconnected often read below MIN_RSSI, and
+            // their missing from `last_ad` is not their being away.
+            if ours && ad.rssi >= MIN_RSSI_CONNECTED {
+                if self.held && self.last_heard.is_none_or(|t| ad.seen.duration_since(t) > HOLD_ABSENCE) {
+                    self.held = false;
+                    log("AirPods were away: auto-connect no longer held");
+                }
+                self.last_heard = Some(ad.seen);
+            }
             if !ours || ad.rssi < min_rssi {
                 continue;
             }
@@ -584,11 +674,11 @@ impl App {
         }
         if appeared {
             log(format!(
-                "advertisement: {} appeared (auto-connect {}, busy {}, stereo {})",
-                headset.name, self.settings.auto_connect, self.busy, self.status.stereo
+                "advertisement: {} appeared (auto-connect {}, held {}, busy {}, stereo {})",
+                headset.name, self.settings.auto_connect, self.held, self.busy, self.status.stereo
             ));
         }
-        if appeared && self.settings.auto_connect && !self.busy && !self.status.stereo {
+        if appeared && self.settings.auto_connect && !self.held && !self.busy && !self.status.stereo {
             self.auto_connect();
         }
     }
@@ -607,10 +697,13 @@ impl App {
         }
     }
 
-    /// Drops what was learned from the previous headset's broadcasts.
+    /// Drops what was learned from the previous headset's broadcasts, and a
+    /// hold on auto-connect, which was about that headset.
     fn forget_device(&mut self) {
         self.battery = None;
         self.last_ad = None;
+        self.last_heard = None;
+        self.held = false;
         self.last_status = None;
         self.wear = None;
         self.low_notified = 100;
