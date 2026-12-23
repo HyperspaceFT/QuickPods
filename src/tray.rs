@@ -148,6 +148,58 @@ enum OpResult {
     DisconnectFailed(String),
 }
 
+struct Pending {
+    address: u64,
+    /// Automatic failures are only logged: the buds may be in a phone's use.
+    automatic: bool,
+}
+
+impl Pending {
+    fn matches(&self, selected: Option<u64>) -> bool {
+        selected == Some(self.address)
+    }
+}
+
+/// Count absence from the successful disconnect or the latest nearby
+/// broadcast, whichever is later. Queued advertisements can predate either.
+#[derive(Default)]
+struct DisconnectHold(Option<Instant>);
+
+impl DisconnectHold {
+    fn heard(&mut self, seen: Instant) -> bool {
+        let Some(last) = self.0 else { return false };
+        let released = seen.saturating_duration_since(last) > HOLD_ABSENCE;
+        self.0 = (!released).then_some(last.max(seen));
+        released
+    }
+}
+
+#[derive(Default)]
+struct LowBattery {
+    // Per bud: lowest threshold notified and time of that notification.
+    notified: [Option<(u8, Instant)>; 2],
+}
+
+impl LowBattery {
+    fn check(&mut self, battery: &Battery, now: Instant) -> Option<u8> {
+        let buds = [(battery.left, battery.charging_left), (battery.right, battery.charging_right)];
+        // Consume both crossings, but only show one card for the lower level.
+        self.notified.iter_mut().zip(buds).filter_map(|(last, (level, charging))| {
+            let level = level?;
+            if level > LOW_REARM && last.is_some_and(|(_, at)| now.duration_since(at) > LOW_COOLDOWN) {
+                *last = None;
+            }
+            if charging {
+                return None;
+            }
+            let previous = last.map_or(100, |(threshold, _)| threshold);
+            let crossed = LOW_LEVELS.into_iter().filter(|&t| level <= t && t < previous).min()?;
+            *last = Some((crossed, now));
+            Some(level)
+        }).min()
+    }
+}
+
 struct App {
     hwnd: HWND,
     zh: bool,
@@ -167,17 +219,11 @@ struct App {
     wear: Option<Wear>,
     auto_pause: AutoPause,
     game_mic: GameMic,
-    /// Lowest level already notified; 100 when none.
-    low_notified: u8,
-    low_notified_at: Option<Instant>,
+    low: LowBattery,
     senders: Senders,
     /// Which buds report charging (in the case), and since when.
     charging_since: Option<((bool, bool), Instant)>,
-    busy: bool,
-    /// The running connect was started by auto-connect, not by the user: if it
-    /// fails, that is only logged (the AirPods may be in a phone's use or back
-    /// in the case, and nobody asked for them here).
-    automatic: bool,
+    pending: Option<Pending>,
     /// The shortcut is registered (it can be off, or taken by another program).
     hotkey_ok: bool,
     icon_on: HICON,
@@ -186,13 +232,7 @@ struct App {
     watcher: Option<(ble::Watcher, Instant)>,
     /// Starting the watcher fails, or it keeps stopping (logged once).
     watcher_failed: bool,
-    /// Last broadcast of ours at MIN_RSSI_CONNECTED, also while disconnected
-    /// (`last_ad` follows MIN_RSSI then): what the hold measures "away" by.
-    last_heard: Option<Instant>,
-    /// The user disconnected by hand: auto-connect waits until the AirPods
-    /// have been away for HOLD_ABSENCE (`last_heard`), or the user connects,
-    /// picks another headset, or QuickPods starts again.
-    held: bool,
+    hold: DisconnectHold,
 }
 
 /// Loads an icon embedded by build.rs (assets/quickpods.rc) at tray size.
@@ -260,19 +300,16 @@ pub fn run() -> windows::core::Result<()> {
             wear: None,
             auto_pause: AutoPause::default(),
             game_mic: GameMic::default(),
-            low_notified: 100,
-            low_notified_at: None,
+            low: LowBattery::default(),
             senders: Senders::default(),
             charging_since: None,
-            busy: false,
-            automatic: false,
+            pending: None,
             hotkey_ok: false,
             icon_on: load_icon(instance.into(), 1),
             icon_off: load_icon(instance.into(), 2),
             watcher: None,
             watcher_failed: false,
-            last_heard: None,
-            held: false,
+            hold: DisconnectHold::default(),
         };
         autostart::refresh();
         autostart::set_start_menu(app.settings.start_menu);
@@ -454,8 +491,8 @@ impl App {
                 if self.last_ad.is_some() {
                     self.last_ad = Some(now);
                 }
-                if self.last_heard.is_some() {
-                    self.last_heard = Some(now);
+                if self.hold.0.is_some() {
+                    self.hold = DisconnectHold(Some(now));
                 }
                 self.watcher = Some((w, now));
             }
@@ -472,6 +509,7 @@ impl App {
         if let Ok(mut list) = self.audio.discover() {
             list.sort_by_key(|h| (!h.is_apple(), h.name.to_lowercase()));
             self.headsets = list;
+            self.track_selected();
         }
     }
 
@@ -489,7 +527,7 @@ impl App {
         }
         // The same headset losing its audio; not a switch to another headset,
         // and not a blip in the middle of connecting.
-        let disconnected = dropped && self.status_for == address && !self.busy;
+        let disconnected = dropped && self.status_for == address && self.pending.is_none();
         self.status = status;
         self.status_for = address;
         self.update_tip();
@@ -525,16 +563,14 @@ impl App {
 
     /// The tray icon, menu and shortcut: connects or disconnects.
     fn toggle(&mut self) {
-        self.start(false);
+        self.start(None);
     }
 
-    /// Auto-connect: only ever connects, and says nothing when that fails.
-    fn auto_connect(&mut self) {
-        self.start(true);
-    }
-
-    fn start(&mut self, automatic: bool) {
-        if self.busy {
+    /// With a broadcast address, only connect that device, and stay silent
+    /// on failure. Without one, toggle the selected device manually.
+    fn start(&mut self, appeared: Option<u64>) {
+        let automatic = appeared.is_some();
+        if self.pending.is_some() {
             return;
         }
         self.rediscover();
@@ -545,6 +581,10 @@ impl App {
             }
             return;
         };
+        let address = headset.address;
+        if appeared.is_some_and(|source| source != address) {
+            return;
+        }
         let job = if self.audio.status(&headset).map(|s| s.stereo).unwrap_or(false) {
             if automatic {
                 return;
@@ -558,18 +598,22 @@ impl App {
         let manual_connect = matches!(job, Job::Connect(_)) && !automatic;
         if worker().send(job).is_ok() {
             if manual_connect {
-                self.held = false;
+                self.hold = DisconnectHold::default();
             }
-            self.busy = true;
-            self.automatic = automatic;
+            self.pending = Some(Pending { address, automatic });
             self.update_tip();
         }
     }
 
     fn on_op_done(&mut self) {
-        self.busy = false;
-        let automatic = std::mem::take(&mut self.automatic);
+        let Some(pending) = self.pending.take() else { return };
         let result = OP_RESULT.lock().ok().and_then(|mut r| r.take());
+        // Results are already logged by the worker. Never attach an old
+        // operation's card or disconnect hold to the newly selected device.
+        if !pending.matches(self.selected().map(|h| h.address)) {
+            self.refresh_status();
+            return;
+        }
         let name = self.selected().map(|h| h.name.clone()).unwrap_or_default();
         match result {
             Some(OpResult::Connected(took)) => {
@@ -583,7 +627,7 @@ impl App {
                 let card = Content { title: name.clone(), subtitle, rings };
                 self.notify(&card, "QuickPods", &text);
             }
-            Some(OpResult::ConnectFailed(_)) if automatic => log("automatic connect failed; not shown"),
+            Some(OpResult::ConnectFailed(_)) if pending.automatic => log("automatic connect failed; not shown"),
             Some(OpResult::ConnectFailed(why)) => {
                 let title = self.t("连接失败", "Could not connect");
                 self.balloon(title, &describe(why.as_ref(), self.zh));
@@ -595,7 +639,7 @@ impl App {
             // Only a disconnect the user asked for comes here (auto-connect
             // never disconnects): keep auto-connect from taking them back.
             Some(OpResult::Disconnected) => {
-                self.held = true;
+                self.hold = DisconnectHold(Some(Instant::now()));
                 log("auto-connect held until the AirPods are away or you connect");
             }
             None => {}
@@ -616,11 +660,6 @@ impl App {
     fn on_advertisements(&mut self) {
         let ads: Vec<PodsAdvertisement> = ADS.lock().map(|mut a| std::mem::take(&mut *a)).unwrap_or_default();
         let Some(headset) = self.selected().cloned() else { return };
-        // Also catches the selection changing by itself (a pairing removed).
-        if self.tracked != Some(headset.address) {
-            self.tracked = Some(headset.address);
-            self.forget_device();
-        }
         let Some(pid) = headset.pid else { return };
         let mut appeared = false;
         let mut matched = false;
@@ -632,12 +671,8 @@ impl App {
             // The hold counts any broadcast of ours at the looser limit: worn
             // buds that were just disconnected often read below MIN_RSSI, and
             // their missing from `last_ad` is not their being away.
-            if ours && ad.rssi >= MIN_RSSI_CONNECTED {
-                if self.held && self.last_heard.is_none_or(|t| ad.seen.duration_since(t) > HOLD_ABSENCE) {
-                    self.held = false;
-                    log("AirPods were away: auto-connect no longer held");
-                }
-                self.last_heard = Some(ad.seen);
+            if ours && ad.rssi >= MIN_RSSI_CONNECTED && self.hold.heard(ad.seen) {
+                log("AirPods were away: auto-connect no longer held");
             }
             if !ours || ad.rssi < min_rssi {
                 continue;
@@ -675,11 +710,11 @@ impl App {
         if appeared {
             log(format!(
                 "advertisement: {} appeared (auto-connect {}, held {}, busy {}, stereo {})",
-                headset.name, self.settings.auto_connect, self.held, self.busy, self.status.stereo
+                headset.name, self.settings.auto_connect, self.hold.0.is_some(), self.pending.is_some(), self.status.stereo
             ));
         }
-        if appeared && self.settings.auto_connect && !self.held && !self.busy && !self.status.stereo {
-            self.auto_connect();
+        if appeared && self.settings.auto_connect && self.hold.0.is_none() && self.pending.is_none() && !self.status.stereo {
+            self.start(Some(headset.address));
         }
     }
 
@@ -699,15 +734,21 @@ impl App {
 
     /// Drops what was learned from the previous headset's broadcasts, and a
     /// hold on auto-connect, which was about that headset.
-    fn forget_device(&mut self) {
+    fn track_selected(&mut self) {
+        let selected = self.selected().map(|h| h.address);
+        if self.tracked == selected {
+            return;
+        }
+        self.tracked = selected;
+        // A failed status read may reuse a sample only for the same device.
+        self.status = Status::default();
+        self.status_for = None;
         self.battery = None;
         self.last_ad = None;
-        self.last_heard = None;
-        self.held = false;
+        self.hold = DisconnectHold::default();
         self.last_status = None;
         self.wear = None;
-        self.low_notified = 100;
-        self.low_notified_at = None;
+        self.low = LowBattery::default();
         self.senders.clear();
         self.charging_since = None;
         self.auto_pause.reset();
@@ -719,20 +760,7 @@ impl App {
         if !self.settings.low_battery || !self.status.stereo {
             return;
         }
-        let buds = [(battery.left, battery.charging_left), (battery.right, battery.charging_right)];
-        // Charged back up in the case counts as well as running above it.
-        let charged = buds.iter().any(|&(level, charging)| charging && level.is_some_and(|l| l > LOW_REARM));
-        let level = buds.into_iter().filter_map(|(level, charging)| level.filter(|_| !charging)).min();
-        if charged || level.is_some_and(|l| l > LOW_REARM) {
-            if self.low_notified_at.is_none_or(|t| t.elapsed() > LOW_COOLDOWN) {
-                self.low_notified = 100;
-            }
-            return;
-        }
-        let Some(level) = level else { return };
-        let Some(&crossed) = LOW_LEVELS.iter().filter(|&&t| level <= t && t < self.low_notified).min() else { return };
-        self.low_notified = crossed;
-        self.low_notified_at = Some(Instant::now());
+        let Some(level) = self.low.check(battery, Instant::now()) else { return };
         log(format!("low battery: {level} %"));
         let title = self.t("AirPods 电量低", "AirPods battery low");
         let text = if self.zh { format!("{name} 剩余 {level}%") } else { format!("{name}: {level}% left") };
@@ -796,14 +824,14 @@ impl App {
             }
             let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &HSTRING::from(self.status_line()));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let toggle = if self.busy {
+            let toggle = if self.pending.is_some() {
                 self.t("正在处理…", "Working…")
             } else if self.status.stereo {
                 self.t("断开", "Disconnect")
             } else {
                 self.t("连接", "Connect")
             };
-            let grayed = if self.busy || self.headsets.is_empty() { MF_GRAYED } else { MF_ENABLED };
+            let grayed = if self.pending.is_some() || self.headsets.is_empty() { MF_GRAYED } else { MF_ENABLED };
             // The shortcut, right-aligned after a tab.
             let toggle = match self.settings.hotkey.filter(|_| self.hotkey_ok) {
                 Some(key) => format!("{toggle}\t{key}"),
@@ -932,10 +960,7 @@ impl App {
                 self.settings.device = Some(address);
                 self.settings.save();
                 // Picking the headset already in use keeps what is known about it.
-                if self.tracked != Some(address) {
-                    self.tracked = Some(address);
-                    self.forget_device();
-                }
+                self.track_selected();
                 self.refresh_status();
             }
             _ => {}
@@ -943,7 +968,7 @@ impl App {
     }
 
     fn status_line(&self) -> String {
-        let state = if self.busy {
+        let state = if self.pending.is_some() {
             self.t("正在处理…", "Working…")
         } else if self.status.stereo {
             self.t("已连接", "Connected")
@@ -1094,6 +1119,52 @@ mod tests {
 
     fn ring(glyph: Glyph, level: u8, charging: bool) -> Ring {
         Ring { glyph, level, charging }
+    }
+
+    #[test]
+    fn charging_bud_does_not_mask_or_rearm_the_other_bud() {
+        let mut low = LowBattery::default();
+        let now = Instant::now();
+        let single = battery(Some(80), Some(20), None, (true, false));
+        assert_eq!(low.check(&single, now), Some(20));
+        let later = now + LOW_COOLDOWN + Duration::from_secs(1);
+        assert_eq!(low.check(&single, later), None);
+        assert_eq!(low.check(&battery(Some(80), Some(10), None, (true, false)), later), Some(10));
+        assert_eq!(low.check(&battery(Some(20), Some(10), None, (false, true)), later), Some(20));
+    }
+
+    #[test]
+    fn simultaneous_alerts_merge_and_rearm_only_after_recharge_and_cooldown() {
+        let mut low = LowBattery::default();
+        let now = Instant::now();
+        let both = battery(Some(20), Some(10), None, (false, false));
+        let charged = battery(Some(80), None, None, (true, false));
+        assert_eq!(low.check(&both, now), Some(10));
+        assert_eq!(low.check(&charged, now), None);
+        assert_eq!(low.check(&both, now), None);
+        let later = now + LOW_COOLDOWN + Duration::from_secs(1);
+        assert_eq!(low.check(&charged, later), None);
+        assert_eq!(low.check(&both, later), Some(20));
+    }
+
+    #[test]
+    fn first_broadcast_after_disconnect_respects_hold() {
+        let queued = Instant::now();
+        let now = queued + Duration::from_secs(90);
+        let mut hold = DisconnectHold(Some(now));
+        assert!(!hold.heard(queued));
+        assert!(!hold.heard(now + Duration::from_secs(1)));
+        assert!(!hold.heard(now + Duration::from_secs(61)));
+        assert!(hold.heard(now + Duration::from_secs(122)));
+        assert!(hold.0.is_none());
+    }
+
+    #[test]
+    fn completion_belongs_to_the_original_device() {
+        let pending = Pending { address: 1, automatic: false };
+        assert!(pending.matches(Some(1)));
+        assert!(!pending.matches(Some(2)));
+        assert!(!pending.matches(None));
     }
 
     #[test]
