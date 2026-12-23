@@ -8,7 +8,7 @@
 
 use std::mem::size_of;
 
-use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES};
 use windows::Win32::Media::Audio::{ERole, eCommunications, eConsole, eMultimedia};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -71,7 +71,14 @@ impl GameMic {
     /// Call every few seconds. `chosen` is the microphone picked in the
     /// settings; None (or one that is not there now) picks one (see `pick`).
     pub fn update(&mut self, audio: &mut AudioStack, enabled: bool, apps: &[String], chosen: Option<&str>) {
-        let game = enabled && running(apps);
+        // An incomplete scan says nothing about a game's exit. Keep every
+        // role unchanged until the next tick. Disabling still restores now.
+        let game = if enabled {
+            let Ok(active) = running(apps) else { return };
+            active
+        } else {
+            false
+        };
         if !game && self.switched.iter().all(Option::is_none) {
             return;
         }
@@ -171,24 +178,32 @@ fn same_program(listed: &str, exe: &str) -> bool {
 }
 
 /// Whether any listed program is running.
-fn running(apps: &[String]) -> bool {
+fn running(apps: &[String]) -> windows::core::Result<bool> {
     if apps.is_empty() {
-        return false;
+        return Ok(false);
     }
     unsafe {
-        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return false };
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)?;
         let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-        let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
-        let mut found = false;
-        while more && !found {
+        let mut next = Process32FirstW(snapshot, &mut entry);
+        let result = loop {
+            if let Err(error) = next {
+                break scan_end(error);
+            }
             let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
             let exe = String::from_utf16_lossy(&entry.szExeFile[..len]);
-            found = apps.iter().any(|a| same_program(a, &exe));
-            more = Process32NextW(snapshot, &mut entry).is_ok();
-        }
+            if apps.iter().any(|a| same_program(a, &exe)) {
+                break Ok(true);
+            }
+            next = Process32NextW(snapshot, &mut entry);
+        };
         let _ = CloseHandle(snapshot);
-        found
+        result
     }
+}
+
+fn scan_end(error: windows::core::Error) -> windows::core::Result<bool> {
+    if error.code() == ERROR_NO_MORE_FILES.to_hresult() { Ok(false) } else { Err(error) }
 }
 
 #[cfg(test)]
@@ -197,6 +212,16 @@ mod tests {
 
     fn mic(id: &str, bluetooth: bool, rank: u8) -> Microphone {
         Microphone { id: id.into(), name: id.into(), bluetooth, rank }
+    }
+
+    #[test]
+    fn only_a_complete_scan_reports_no_game() {
+        use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+        use windows::core::Error;
+
+        assert!(!running(&[]).unwrap());
+        assert!(!scan_end(Error::from_hresult(ERROR_NO_MORE_FILES.to_hresult())).unwrap());
+        assert!(scan_end(Error::from_hresult(ERROR_ACCESS_DENIED.to_hresult())).is_err());
     }
 
     #[test]
