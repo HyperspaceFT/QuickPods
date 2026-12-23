@@ -15,6 +15,7 @@ mod settings;
 mod settings_window;
 mod tray;
 
+use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
@@ -23,7 +24,7 @@ use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::core::w;
 
-fn main() -> windows::core::Result<()> {
+fn main() -> windows::core::Result<ExitCode> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(command) = args.first() {
         return cli(command, args.get(1).map(String::as_str));
@@ -33,11 +34,12 @@ fn main() -> windows::core::Result<()> {
         let _instance = CreateMutexW(None, true, w!("Local\\QuickPods.SingleInstance"))?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             tray::notify_running_instance();
-            return Ok(());
+            return Ok(ExitCode::SUCCESS);
         }
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
     }
-    tray::run()
+    tray::run()?;
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Command-line diagnostics, for bug reports and testing without the tray:
@@ -45,7 +47,7 @@ fn main() -> windows::core::Result<()> {
 ///                                 (10 s unless given)
 ///   quickpods --connect [name]    connect and print how long audio took
 ///   quickpods --disconnect [name]
-fn cli(command: &str, target: Option<&str>) -> windows::core::Result<()> {
+fn cli(command: &str, target: Option<&str>) -> windows::core::Result<ExitCode> {
     unsafe {
         // Release builds have no console of their own; write to the caller's.
         let _ = AttachConsole(ATTACH_PARENT_PROCESS);
@@ -96,28 +98,38 @@ fn cli(command: &str, target: Option<&str>) -> windows::core::Result<()> {
             });
             if let Err(e) = &_watcher {
                 println!("  BLE watcher failed: {}", e.message());
+                return Ok(ExitCode::FAILURE);
             }
             std::thread::sleep(Duration::from_secs(listen));
         }
         "--connect" | "--disconnect" => {
             let Some(h) = pick() else {
                 println!("no matching headset");
-                return Ok(());
+                return Ok(ExitCode::FAILURE);
             };
             let started = Instant::now();
             if command == "--connect" {
                 match stack.connect(&h, Duration::from_secs(20)) {
                     Ok(took) => println!("{}: audio ready in {} ms", h.name, took.as_millis()),
-                    Err(e) => println!("{}: connect failed: {e:?}", h.name),
+                    Err(e) => {
+                        println!("{}: connect failed: {e:?}", h.name);
+                        return Ok(ExitCode::FAILURE);
+                    }
                 }
             } else {
                 match stack.disconnect(&h) {
                     Ok(()) => println!("{}: disconnect sent ({} ms)", h.name, started.elapsed().as_millis()),
-                    Err(e) => println!("{}: disconnect failed: {}", h.name, e.message()),
+                    Err(e) => {
+                        println!("{}: disconnect failed: {}", h.name, e.message());
+                        return Ok(ExitCode::FAILURE);
+                    }
                 }
             }
         }
-        _ => println!("usage: quickpods [--diag [seconds] | --connect [name] | --disconnect [name]]"),
+        _ => {
+            println!("usage: quickpods [--diag [seconds] | --connect [name] | --disconnect [name]]");
+            return Ok(ExitCode::FAILURE);
+        }
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
